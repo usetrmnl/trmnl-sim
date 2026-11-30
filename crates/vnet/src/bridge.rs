@@ -49,6 +49,11 @@ impl Bridge {
         self.cut = Some((cut.after_bytes, cut));
     }
 
+    /// Fault: cut and stalled for good. Nothing more comes from the host on this connection.
+    pub fn stalled(&self) -> bool {
+        matches!(self.cut, Some((0, cut)) if cut.stall)
+    }
+
     pub fn pump(&mut self, sock: &mut tcp::Socket<'_>) -> PumpResult {
         let state = sock.state();
         match state {

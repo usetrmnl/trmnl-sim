@@ -143,11 +143,23 @@ impl VirtualNet {
     /// pending connects, DNS lookups, recent UDP). Simulators use this to avoid
     /// fast-forwarding guest time while waiting on the real network.
     pub fn busy(&self) -> bool {
-        !self.tcp.is_empty()
+        self.tcp.values().any(|flow| self.in_flight(flow))
             || !self.dns_inflight.is_empty()
             || !self.downlink.is_empty()
             || !self.uplink.is_empty()
             || self.udp.values().any(|f| f.last.elapsed() < std::time::Duration::from_secs(2))
+    }
+
+    /// Can the host still send the guest anything on this connection? Not once a `tcp_cut`
+    /// fault stalled it and the guest has everything that was let through: the guest then waits
+    /// out its own timeout, which needn't take wall-clock time.
+    fn in_flight(&self, flow: &TcpFlow) -> bool {
+        match flow {
+            TcpFlow::Pending { .. } => true,
+            TcpFlow::Active { handle, bridge } => {
+                !bridge.stalled() || self.sockets.get::<tcp::Socket>(*handle).send_queue() > 0
+            }
+        }
     }
 
     pub fn guest_lease(&self) -> Option<Ipv4Addr> {
