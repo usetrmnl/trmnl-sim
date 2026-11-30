@@ -200,6 +200,7 @@ pub static ENDPOINTS: &[Endpoint] = &[
             body("display_idle", Ty::Boolean, "the panel is not busy"),
             body("wifi_connected", Ty::Boolean, "WiFi connected (or not)"),
             body("portal", Ty::Boolean, "captive portal up (or not)"),
+            body("sim_time_s", Ty::Number, "virtual time has got to this many seconds (see sim_time_s in the status)"),
             body("timeout_s", Ty::Number, "wall-clock seconds (default 60)"),
             body("settle_ms", Ty::Integer, "once satisfied, wait this long (wall ms) and check again"),
         ]),

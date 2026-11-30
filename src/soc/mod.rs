@@ -70,6 +70,13 @@ pub trait Machine: Send {
     fn realtime_required(&self) -> bool {
         false
     }
+    /// The device is waiting for a person (the setup portal is up, or it sleeps until it is
+    /// docked or touched): virtual time must not run ahead of wall time in turbo mode either,
+    /// though it can go faster while whoever drives the device is waiting for it in turn
+    /// (`SimHandle::waiting`).
+    fn awaiting_person(&self) -> bool {
+        false
+    }
     /// Nothing happens until something outside the simulation does it (e.g. a light sleep
     /// that only a GPIO can end): the runner can nap instead of spinning at wall-clock pace.
     fn waiting_for_external(&self) -> bool {

@@ -581,6 +581,7 @@ fn set_faults(h: &SimHandle, f: sim_api::Faults) -> Result<(), String> {
 /// Hold the button for exactly `ms` of *virtual* time (timed by the emulator),
 /// returning once it has been released.
 fn press(h: &SimHandle, ms: u64, count: u32, gap_ms: u64) -> Result<(), String> {
+    let _waiting = h.waiting();
     let before = h.status.lock().presses_done;
     h.send(if count > 1 { Command::PressRepeat { ms, gap_ms, count } } else { Command::Press { ms } });
     let total = (ms + gap_ms) * count.max(1) as u64;
@@ -596,6 +597,7 @@ fn press(h: &SimHandle, ms: u64, count: u32, gap_ms: u64) -> Result<(), String> 
 
 /// Tap a touch bar zone for `ms` of virtual time, returning once the finger lifted.
 fn touch(h: &SimHandle, zone: TouchZone, ms: u64) -> Result<(), String> {
+    let _waiting = h.waiting();
     let before = h.status.lock().touches_done;
     h.send(Command::Touch { zone, ms });
     let deadline = Instant::now() + Duration::from_millis(ms * 20 + 30_000);
@@ -625,6 +627,8 @@ pub struct WaitSpec {
     display_idle: bool,
     wifi_connected: Option<bool>,
     portal: Option<bool>,
+    /// Virtual time has got to this many seconds.
+    sim_time_s: Option<f64>,
     timeout: Duration,
     /// Once satisfied, keep waiting this long (wall ms) and re-check; e.g. to
     /// let a refresh animation finish.
@@ -652,6 +656,7 @@ impl WaitSpec {
             display_idle: v["display_idle"].as_bool().unwrap_or(false),
             wifi_connected: v["wifi_connected"].as_bool(),
             portal: v["portal"].as_bool(),
+            sim_time_s: v["sim_time_s"].as_f64(),
             timeout: Duration::from_secs_f64(v["timeout_s"].as_f64().unwrap_or(60.0)),
             settle: Duration::from_millis(v["settle_ms"].as_u64().unwrap_or(0)),
         })
@@ -676,6 +681,7 @@ fn check(h: &SimHandle, s: &WaitSpec) -> Option<Value> {
         || (s.display_idle && st.display_busy)
         || s.wifi_connected.is_some_and(|w| st.wifi_connected != w)
         || s.portal.is_some_and(|p| st.portal_url.is_some() != p)
+        || s.sim_time_s.is_some_and(|t| (st.sim_time_ns as f64) < t * 1e9)
     {
         return None;
     }
@@ -683,6 +689,7 @@ fn check(h: &SimHandle, s: &WaitSpec) -> Option<Value> {
 }
 
 fn wait(h: &SimHandle, s: &WaitSpec) -> Reply {
+    let _waiting = h.waiting();
     let start = Instant::now();
     loop {
         if let Some(line) = check(h, s) {
@@ -708,7 +715,8 @@ fn wait(h: &SimHandle, s: &WaitSpec) -> Reply {
         if start.elapsed() > s.timeout {
             return json_reply(408, json!({"ok": false, "error": "timeout", "status": status_json(h)}));
         }
-        std::thread::sleep(Duration::from_millis(20));
+        // The emulator publishes its status every millisecond while someone waits for it.
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 

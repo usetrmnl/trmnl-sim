@@ -1129,12 +1129,14 @@ impl Machine for Esp32s3 {
     }
 
     fn realtime_required(&self) -> bool {
-        // A light sleep without a timer only ends on an external event (e.g. docking):
-        // fast-forwarding it would just burn virtual time.
-        self.waiting_for_external()
-            || self.hle.wifi.net_busy()
+        self.hle.wifi.net_busy()
             || self.bus.board.realtime_required()
             || self.bus.p.usb_otg.as_ref().is_some_and(|u| u.net_busy())
+    }
+    fn awaiting_person(&self) -> bool {
+        // A light sleep without a timer only ends on an external event (e.g. docking):
+        // fast-forwarding it would just burn virtual time.
+        self.hle.wifi.portal_up() || self.waiting_for_external()
     }
     fn waiting_for_external(&self) -> bool {
         matches!(self.light_sleep, Some((w, opt)) if w.is_none() || opt & (1 << 3) == 0)

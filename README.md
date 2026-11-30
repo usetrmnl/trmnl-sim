@@ -425,10 +425,16 @@ active-CPU rejection, firmware reads after wake, and persistence across process 
 ### Time
 
 Virtual time comes from executed cycles, paced to wall-clock time by default. `--turbo`
-fast-forwards idle periods, but runs in real time while the host network is waited on and
-while the setup portal is up (`POST /wifi {"portal_client": false}` lifts that), so no
-firmware timeout fires early. Deep sleep lasts its real duration unless `--fast-sleep`; end
-it early with `POST /wake` or the button.
+fast-forwards idle periods, but keeps to real time while the host network is waited on (not
+for a connection a `tcp_cut` fault stalled: nothing more comes from the host), and while the
+device waits for a person: its setup portal is up, or an X sleeps until it is docked or
+touched. So no firmware timeout fires early. While a control API `wait` blocks, whoever drives
+the device isn't about to act on it, and a device waiting for a person runs about 50 times
+faster than real time (`POST /wifi {"portal_client": false}` lets an unattended portal run
+flat out). A device that falls behind real time (a busy CPU on a busy host) doesn't catch up
+later: it would skip its next wait before the host could answer. Deep sleep lasts its real
+duration unless `--fast-sleep` (turbo only runs ahead until the panel has finished a refresh);
+end it early with `POST /wake` or the button.
 
 ### Save points
 
@@ -464,7 +470,7 @@ build; restoring onto another build, or saving mid-refresh, is refused.
 | `POST /turbo {"on": bool}`, `/pause {"on": bool}` | |
 | `POST /debug` | dump CPU state, backtrace, FreeRTOS task and board diagnostics to the console |
 | `GET /console?since=N` | serial lines with absolute indices |
-| `POST /wait {...}` | block on conditions, `timeout_s`, `settle_ms`; 408 on timeout, 409 if the CPU halted |
+| `POST /wait {...}` | block on conditions (console, state, refreshes, WiFi, portal, `sim_time_s`: virtual time has got there), `timeout_s`, `settle_ms`; 408 on timeout, 409 if the CPU halted |
 | `GET /screenshot[?x=&y=&w=&h=]` | grayscale PNG (0 = ink); RGB on color panels. `?frame=black` or `?frame=white` gives the whole screen inside the device frame, as RGBA |
 | `POST /screenshot/compare?tolerance=&max_ratio=[&x=&y=&w=&h=]` | PNG body in; `{"match", "diff_pixels", "diff_ratio"}` |
 | `GET /mock` | built-in mock server state |
