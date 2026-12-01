@@ -284,10 +284,16 @@ impl WifiState {
         &self.net_faults
     }
 
-    /// Guest time must track wall time: host-side network activity is in flight,
-    /// or the setup portal is up (the device is waiting for a person/browser).
+    /// Guest time must track wall time: host-side network activity is in flight (the device's
+    /// connections, or a browser's to the setup portal).
     pub fn net_busy(&self) -> bool {
-        (self.connected.is_some() && self.net.busy()) || (self.ap_client.is_some() && !self.portal_client_away)
+        (self.connected.is_some() && self.net.busy()) || self.ap_client.as_ref().is_some_and(|c| c.busy())
+    }
+
+    /// The setup portal is up: the device is waiting for a person/browser, who goes by
+    /// wall-clock time.
+    pub fn portal_up(&self) -> bool {
+        self.ap_client.is_some() && !self.portal_client_away
     }
 
     /// The host's portal client joins the soft-AP whenever it runs (true, the default) or

@@ -16,6 +16,7 @@ pub use framed::*;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::Mutex;
@@ -912,11 +913,30 @@ pub struct SimHandle {
     pub console: Arc<Mutex<Console>>,
     pub status: Arc<Mutex<Status>>,
     pub commands: Sender<Command>,
+    /// How many clients are blocked until the device does something (see [`SimHandle::waiting`]).
+    pub waiters: Arc<AtomicUsize>,
 }
 
 impl SimHandle {
     pub fn send(&self, c: Command) {
         let _ = self.commands.send(c);
+    }
+
+    /// Hold the result while blocked until the device does something (a control API wait): whoever
+    /// drives the device is then not about to act on it, so turbo needn't keep to wall-clock time
+    /// for their sake (the setup portal waiting for its person).
+    pub fn waiting(&self) -> Waiting {
+        self.waiters.fetch_add(1, Ordering::Relaxed);
+        Waiting(self.waiters.clone())
+    }
+}
+
+/// See [`SimHandle::waiting`].
+pub struct Waiting(Arc<AtomicUsize>);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -926,15 +946,24 @@ pub struct SimPorts {
     pub console: Arc<Mutex<Console>>,
     pub status: Arc<Mutex<Status>>,
     pub commands: Receiver<Command>,
+    /// How many clients are blocked until the device does something (see [`SimHandle::waiting`]).
+    pub waiters: Arc<AtomicUsize>,
 }
 
 pub fn channel(frame: SharedFrame) -> (SimHandle, SimPorts) {
     let (tx, rx) = crossbeam_channel::unbounded();
     let console = Arc::new(Mutex::new(Console::default()));
     let status = Arc::new(Mutex::new(Status::default()));
+    let waiters = Arc::new(AtomicUsize::new(0));
     (
-        SimHandle { frame: frame.clone(), console: console.clone(), status: status.clone(), commands: tx },
-        SimPorts { frame, console, status, commands: rx },
+        SimHandle {
+            frame: frame.clone(),
+            console: console.clone(),
+            status: status.clone(),
+            commands: tx,
+            waiters: waiters.clone(),
+        },
+        SimPorts { frame, console, status, commands: rx, waiters },
     )
 }
 

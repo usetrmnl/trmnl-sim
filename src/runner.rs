@@ -3,6 +3,7 @@
 //! status/console output through `sim_api`.
 
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use sim_api::{
@@ -284,6 +285,13 @@ fn describe_restore(sp: &SavePoint) -> String {
 }
 
 const PACED_SLICE_MIN_NS: u64 = 1_000_000;
+/// How far behind wall-clock time a paced guest may be and still catch up (a slice).
+const MAX_LAG_NS: u64 = 20_000_000;
+/// How many times faster than wall-clock time turbo runs a device that waits for a person
+/// (the setup portal is up) while whoever drives it waits for the device in turn (a control API
+/// wait). Not flat out: a wait sees its condition a couple of milliseconds after it holds, and
+/// the device mustn't be minutes on by then (its portal would have timed out).
+const ATTENDED_SPEED: u64 = 50;
 
 pub fn run(mut m: Box<dyn Machine>, ports: SimPorts, mut opts: RunnerOptions) -> RunOutcome {
     let started = Instant::now();
@@ -300,6 +308,7 @@ pub fn run(mut m: Box<dyn Machine>, ports: SimPorts, mut opts: RunnerOptions) ->
     let mut halted_msg = String::new();
     let mut last_portal: Option<String> = None;
     let mut was_realtime = true;
+    let mut was_speed = 1;
     let mut release_at: Option<u64> = None;
     // A PressRepeat in progress: the next press starts at `press_at`; (ms, gap, presses left).
     let mut press_at: Option<u64> = None;
@@ -721,23 +730,37 @@ pub fn run(mut m: Box<dyn Machine>, ports: SimPorts, mut opts: RunnerOptions) ->
             _ if paused || debugger.stopped => next_cmd = ports.commands.recv_timeout(Duration::from_millis(10)).ok(),
             Power::Halted => std::thread::sleep(Duration::from_millis(20)),
             Power::On => {
-                // Turbo fast-forwards, except while the host network is in use.
-                let realtime = !turbo || m.realtime_required();
-                if turbo && realtime && !was_realtime {
+                // Turbo fast-forwards, except while the host network is in use or the device waits
+                // for a person: then it keeps to wall-clock time, or to ATTENDED_SPEED times that
+                // while only the person is waited for and they wait for the device.
+                let waited = ports.waiters.load(Ordering::Relaxed) > 0;
+                let host = m.realtime_required();
+                let realtime = !turbo || host || m.awaiting_person();
+                let speed = if turbo && !host && waited { ATTENDED_SPEED } else { 1 };
+                if turbo && realtime && (!was_realtime || speed != was_speed) {
                     anchor_wall = Instant::now();
                     anchor_virt = now_v;
                 }
                 was_realtime = realtime;
-                let wall_target = anchor_virt + anchor_wall.elapsed().as_nanos() as u64;
+                was_speed = speed;
+                let mut wall_target = anchor_virt + anchor_wall.elapsed().as_nanos() as u64 * speed;
+                // A guest that fell behind wall-clock time (busy, on a busy host) doesn't make it
+                // up: it would skip its next wait in no time, before the host it waits for (a
+                // server's reply) had any.
+                if realtime && wall_target > now_v + MAX_LAG_NS * speed {
+                    anchor_wall = Instant::now();
+                    anchor_virt = now_v + MAX_LAG_NS * speed;
+                    wall_target = anchor_virt;
+                }
                 let mut target = if realtime { wall_target.min(now_v + 20_000_000) } else { now_v + 20_000_000 };
                 for t in [release_at, press_at, touch_release_at.map(|t| t.0)].into_iter().flatten() {
                     target = target.min(t.max(now_v + 1));
                 }
                 // Wait for a whole slice of wall time: an idle guest otherwise runs microsecond slices
                 // flat out, and each one wakes it from WFI.
-                let behind_wall = (now_v + PACED_SLICE_MIN_NS).saturating_sub(wall_target);
+                let behind_wall = (now_v + PACED_SLICE_MIN_NS * speed).saturating_sub(wall_target);
                 if realtime && behind_wall > 0 {
-                    std::thread::sleep(Duration::from_nanos(behind_wall));
+                    std::thread::sleep(Duration::from_nanos(behind_wall / speed));
                 } else if target <= now_v {
                     std::thread::sleep(Duration::from_micros(500));
                 } else {
@@ -750,7 +773,7 @@ pub fn run(mut m: Box<dyn Machine>, ports: SimPorts, mut opts: RunnerOptions) ->
                     match exit {
                         // Idle until a command (dock, touch...) arrives: nap rather than spin
                         // through tiny slices; the next slice catches up with wall time.
-                        SliceExit::Reached if realtime && m.waiting_for_external() => {
+                        SliceExit::Reached if realtime && speed == 1 && m.waiting_for_external() => {
                             std::thread::sleep(Duration::from_millis(5))
                         }
                         SliceExit::Reached => {}
@@ -795,7 +818,17 @@ pub fn run(mut m: Box<dyn Machine>, ports: SimPorts, mut opts: RunnerOptions) ->
                 // Time passes; the board (display) keeps animating.
                 // Deep sleep runs in wall-clock time (so it can be observed, and ended with
                 // Wake / the button) unless --fast-sleep.
-                let step = if opts.fast_sleep { 1_000_000_000 } else { wall_target.saturating_sub(now_v) };
+                // Turbo doesn't wait out a refresh the panel is still finishing when the chip sleeps (a
+                // Spectra 6 takes 19 s): it runs ahead until the panel is idle, as it would have with
+                // the CPU still on.
+                let refreshing = turbo && !opts.fast_sleep && m.board().display_status(now_v).0;
+                let step = if opts.fast_sleep {
+                    1_000_000_000
+                } else if refreshing {
+                    20_000_000
+                } else {
+                    wall_target.saturating_sub(now_v)
+                };
                 let step = match wake_at {
                     Some(t) => step.min(t.saturating_sub(now_v)),
                     None => step,
@@ -811,6 +844,9 @@ pub fn run(mut m: Box<dyn Machine>, ports: SimPorts, mut opts: RunnerOptions) ->
                     ports.console.lock().push_sim(if by_gpio { "woken by button" } else { "woken by timer" });
                     boot(m.as_mut(), &ports, &mut opts, ResetKind::DeepSleepWake { by_timer, by_gpio });
                     power = Power::On;
+                    anchor_wall = Instant::now();
+                    anchor_virt = m.now_ns();
+                } else if refreshing {
                     anchor_wall = Instant::now();
                     anchor_virt = m.now_ns();
                 } else if !opts.fast_sleep {
@@ -843,7 +879,10 @@ pub fn run(mut m: Box<dyn Machine>, ports: SimPorts, mut opts: RunnerOptions) ->
             }
         }
 
-        if last_status.elapsed() > Duration::from_millis(50) {
+        // Often while a control API wait looks at it: the wait ends when its condition holds, not
+        // 50 ms on.
+        let waited = ports.waiters.load(Ordering::Relaxed) > 0;
+        if last_status.elapsed() > Duration::from_millis(if waited { 1 } else { 50 }) {
             last_status = Instant::now();
             let (t0, i0, v0) = last_rate;
             let dt = t0.elapsed().as_secs_f64();

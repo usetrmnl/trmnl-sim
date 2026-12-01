@@ -206,7 +206,8 @@ fn tcp_cut_stalls_after_n_bytes() {
     let d = download(&mut g, &mut net, port, Some(Duration::from_secs(1)));
     assert_eq!(d.data.len(), 12_345);
     assert_eq!(d.state, tcp::State::Established, "the connection must stay open");
-    assert!(net.busy());
+    // Nothing more comes from the host: the guest's timeout needn't take wall-clock time.
+    assert!(!net.busy());
 }
 
 #[test]
