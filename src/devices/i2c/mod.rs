@@ -24,6 +24,7 @@ pub mod bq27220;
 pub mod bq27427;
 pub mod env_sensors;
 pub mod iqs323;
+pub mod ist9201;
 pub mod m5_py32;
 pub mod m5ioe1;
 pub mod tca9535;
@@ -89,6 +90,19 @@ impl I2cBus {
     /// Typed mutable access to the first attached device of type `T`.
     pub fn device_mut<T: I2cDevice>(&mut self) -> Option<&mut T> {
         self.devices.iter_mut().find_map(|d| (d.as_mut() as &mut dyn Any).downcast_mut::<T>())
+    }
+
+    /// Typed access to the device of type `T` at `addr` (boards with two of a kind).
+    pub fn device_at<T: I2cDevice>(&self, addr: u8) -> Option<&T> {
+        self.devices.iter().filter(|d| d.address() == addr).find_map(|d| (d.as_ref() as &dyn Any).downcast_ref::<T>())
+    }
+
+    /// Typed mutable access to the device of type `T` at `addr`.
+    pub fn device_at_mut<T: I2cDevice>(&mut self, addr: u8) -> Option<&mut T> {
+        self.devices
+            .iter_mut()
+            .filter(|d| d.address() == addr)
+            .find_map(|d| (d.as_mut() as &mut dyn Any).downcast_mut::<T>())
     }
 
     /// Is a device listening at `addr`?

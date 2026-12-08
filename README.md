@@ -32,6 +32,7 @@ TRMNL devices:
 - `TRMNL_X`
 - `trmnl_gen2`
 - `trmnl_gen2_4clr`
+- `trmnl_frame`
 
 BYOD boards (the firmware's other `device_list[]` rows):
 
@@ -101,6 +102,7 @@ cargo build --release
 ./target/release/trmnl-sim ../trmnl-firmware/.pio/build/TRMNL_X/FW1.8.17-TRMNL_X.bin   # TRMNL X
 ./target/release/trmnl-sim ../trmnl-firmware/.pio/build/seeed_reTerminal_E1002/FW1.8.17-seeed_reTerminal_E1002.bin  # reTerminal E1002
 ./target/release/trmnl-sim ../trmnl-firmware/.pio/build/trmnl_gen2/FW1.8.17-trmnl_gen2.bin   # TRMNL OG gen 2 (ESP32-C5)
+./target/release/trmnl-sim ../trmnl-firmware/.pio/build/trmnl_frame/FW1.8.20-trmnl_frame.bin   # TRMNL Frame (ESP32-C5)
 ```
 
 The GUI's left utility panel has tabs for **Server** (the built-in mock server),
@@ -135,14 +137,14 @@ faults:
 | Internet down | `{"net": {"offline": true}}` | only the host is reachable, like `--offline` |
 | Cut connections | `{"net": {"tcp_cut": {"after_bytes": 20000, "stall": false, "port": 8080}}}` | new TCP connections get a RST (or stall) after N bytes towards the device |
 | Power loss | `{"power_loss": {"partition": "nvs", "op": "program", "nth": 3, "cut": "torn"}}` | one-shot power cut at the `nth` flash `op` (`any`, `program`, `erase`) in a partition or `range`; `cut`: `before`, `torn` (half written) or `after` |
-| I2C device absent | `{"i2c_absent": [85]}` | NACKs everything (X: `0x55` gauge, `0x44` touch bar, `0x20` expander, `0x68` PMIC, `0x18` accelerometer) |
-| Panel stuck | `{"panel_busy_stuck": true}` | OG/BWRY: BUSY held; X: the PMIC never reports power good, on its PWR_GOOD pin or in its register |
+| I2C device absent | `{"i2c_absent": [85]}` | NACKs everything (X: `0x55` gauge, `0x44` touch bar, `0x20` expander, `0x68` PMIC, `0x18` accelerometer; Frame: `0x20`/`0x21` expanders, `0x48` PMIC, `0x55` gauge) |
+| Panel stuck | `{"panel_busy_stuck": true}` | OG/BWRY/Frame: BUSY held; X: the PMIC never reports power good, on its PWR_GOOD pin or in its register |
 | Modem unresponsive | `{"modem_unresponsive": true}` | X: the modem ignores AT commands |
 | Modem AT errors | `{"modem_at_errors": ["AT+CWMODE"]}` | X: ERROR for AT commands starting with these |
 | Modem firmware version | `{"modem_fw_version": "0.9.0"}` | X: `AT+FWVER?` reports this whatever image is flashed |
 | Modem flash failure | `{"modem_flash_fail_after": 1048576}` | X: flashing the modem fails after this many bytes, leaving it half written (it no longer boots) |
 | Chip temperature | `{"chip_temp_c": 60}` | the on-chip sensor reads this instead of 25 °C |
-| Fuel gauge | `{"gauge_reset": true}` | X: the BQ27427 has a power-on reset (once) |
+| Fuel gauge | `{"gauge_reset": true}` | X, Frame: the BQ27427 has a power-on reset (once) |
 | Touch bar | `{"touch_bar": "reset"}` | X: the IQS323 resets (once); `"lockup"`, `"ati_error"` |
 
 `POST /faults` merges (`null` clears one) and `DELETE /faults` clears all. Faults are the
@@ -188,6 +190,20 @@ flashed here, like the firmware the first units shipped with), and a flash that 
 or half written (see the `modem_flash_fail_after` fault) doesn't boot, so the modem stays
 silent until it is flashed again. For a modem firmware update, serve the image from the
 host and point the firmware's URL at it with `--dns` (and `--host-port`).
+
+**The TRMNL Frame** (`trmnl_frame`, the firmware's lib/frame) is an ESP32-C5 module with
+4 MB of PSRAM driving a 31.5" 2560x1440 Spectra 6 panel through eight E Ink E2803
+controllers, one band of the image each, on one SPI bus. Their chip selects, reset and 3.3 V
+supply, the panel's power switches, the charger's status lines and the RGB LED are on two
+TCA9555 I/O expanders (I2C 0x20, 0x21), which GPIO24 powers; an IST9201 PMIC (0x48, PG
+following its EN pin) makes the panel's high voltages, and a BQ27427 gauge (0x55) measures the
+battery. A refresh changes the glass only if the controllers were powered on and the PMIC's
+rails are up. With the panel's own waveform it is the color refresh of the other Spectra 6
+panels (about 19 s); after the firmware loads one (its 4 s fast mode for the loading and
+message screens), the refresh takes as long as that waveform's timeline and every pixel ends as
+its last drive phase leaves it, so the fast mode shows black and white only. GPIO0 is the
+button; GPIO1 and GPIO4, which also wake the device, are never pressed. The LED's color is in
+the `--profile` diagnostics.
 
 ### USB Ethernet
 
@@ -650,10 +666,11 @@ trmnl-sim (bin)        CLI, runner (pacing, power states, commands)
 ├─ periph/             IP blocks shared by chips (SYSTIMER, I2C engine, SHA, AES/RSA math, EC math,
 │                      the DWC2 USB OTG host controller)
 ├─ board/              what's wired to the pins (spi_epd.rs: OG, BWRY and SPI-panel BYOD boards;
-│                      trmnl_x.rs; parallel_byod.rs: PaperS3, T5 Pro); Board trait
-├─ devices/            e-paper controllers (UC8179/UC81xx, SSD16xx, dual-CS, parallel), SPI NOR flash,
-│                      ESP-AT modem, I2C chips (TCA9535, TPS65185, IQS323, BQ27427, BMA530, BQ27220,
-│                      AXP2101, M5Stack PY32 and M5IOE1), USB devices (the RTL8153 Ethernet adapter)
+│                      trmnl_x.rs; trmnl_frame.rs; parallel_byod.rs: PaperS3, T5 Pro); Board trait
+├─ devices/            e-paper controllers (UC8179/UC81xx, SSD16xx, dual-CS, parallel, the Frame's eight
+│                      E2803s), SPI NOR flash, ESP-AT modem, I2C chips (TCA9535/TCA9555, TPS65185,
+│                      IST9201, IQS323, BQ27427, BMA530, BQ27220, AXP2101, M5Stack PY32 and M5IOE1),
+│                      USB devices (the RTL8153 Ethernet adapter)
 ├─ coverage/           executed-instruction bitmaps, DWARF line mapping, lcov output
 ├─ hle/                ESP-IDF function replacements by ELF symbol (WiFi driver, sleep,
 │                      ADC), ISA-neutral; hooks can call back into guest code or wrap it
@@ -687,7 +704,8 @@ found this way.
 ## Limitations
 
 - ESP32-C3, ESP32-S3 and ESP32-C5 only (no classic ESP32). BYOD boards model what the
-  firmware uses: no SD cards, touch panels or power latches; charging only on the X and gen 2.
+  firmware uses: no SD cards, touch panels or power latches; charging only on the X, gen 2 and
+  Frame.
 - ESP32-C5: no ADC (HLE'd through `analogRead*`), LP core or PARLIO RX; the ECDSA accelerator
   only verifies; no WiFi 6 details or BLE.
 - WiFi is modelled at the IDF driver API, not 802.11: signal, roaming and power save are canned.
@@ -701,6 +719,10 @@ found this way.
   up, a connection only works over the interface that opened it.
 - TRMNL X: the accelerometer gives raw samples only (no orientation engine or INT1); the
   modem does station mode and HTTP GET only.
+- TRMNL Frame: the E2803's register values and read answers are what the firmware needs (its
+  status, temperature, power and VCOM reads), not a datasheet's; the LED's PWM brightness and
+  the expanders' interrupt lines are not modelled; the power rails' order and timing are not
+  checked (only the PMIC's PG).
 - Timing counts instructions (1 per cycle), not cycles; flash operations are instant.
 - The e-paper model is exact in pixels but approximate in grays and ghosting; the 4-color
   refresh is a fixed frame sequence.

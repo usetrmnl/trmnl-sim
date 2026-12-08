@@ -542,6 +542,24 @@ mod tests {
     }
 
     #[test]
+    fn frame_board_round_trips() {
+        use crate::board::trmnl_frame::TrmnlFrame;
+        board_round_trip(
+            || Box::new(TrmnlFrame::new()),
+            |b| {
+                b.gpio_out(0, 1 << 24, 1 << 24); // the expanders' supply
+                assert!(b.i2c_start(0, 0, 0x21, false));
+                for byte in [0x06, 0xff, 0xfd] {
+                    b.i2c_write(0, 0, byte); // P1_1 (EN_VIN_SCREEN_3V3) an output, high
+                }
+                b.i2c_stop(0, 0);
+                b.set_docked(true);
+                b.set_battery_mv(3800);
+            },
+        );
+    }
+
+    #[test]
     fn refuses_other_firmware_and_boards() {
         let sp = sample();
         assert!(sp.check_compatible(&sp.firmware, "TRMNL OG").is_ok());

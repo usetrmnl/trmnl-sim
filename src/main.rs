@@ -177,7 +177,7 @@ struct Cli {
 
 /// Every PlatformIO environment the simulator has a board for, with the board's name.
 fn board_envs() -> Vec<(&'static str, &'static str)> {
-    let mut v = vec![(board::trmnl_x::ENV, "TRMNL X")];
+    let mut v = vec![(board::trmnl_x::ENV, "TRMNL X"), (board::trmnl_frame::ENV, board::trmnl_frame::NAME)];
     v.extend(board::spi_epd::SPECS.iter().flat_map(|s| s.envs.iter().map(|e| (*e, s.name))));
     v.extend(board::parallel_byod::SPECS.iter().flat_map(|s| s.envs.iter().map(|e| (*e, s.name))));
     v
@@ -295,7 +295,8 @@ fn main() -> Result<()> {
 
     let parallel_spec = board::parallel_byod::find(&env);
     let spi_spec = board::spi_epd::find(&env);
-    if parallel_spec.is_none() && spi_spec.is_none() && env != board::trmnl_x::ENV {
+    let frame_board = env == board::trmnl_frame::ENV;
+    if parallel_spec.is_none() && spi_spec.is_none() && env != board::trmnl_x::ENV && !frame_board {
         anyhow::bail!("unknown PlatformIO environment {env:?} (known: {})", envs.join(", "));
     }
     let (board, frame, panel): (Box<dyn board::Board>, sim_api::SharedFrame, mock_trmnl::Panel) = match spi_spec {
@@ -311,6 +312,15 @@ fn main() -> Result<()> {
             let b = board::spi_epd::SpiEpdBoard::new(spec, cli.panel_rev, &cli.sensor);
             let frame = b.panel.frame();
             (Box::new(b), frame, spec.panel.mock_panel())
+        }
+        None if frame_board => {
+            if fw.chip_id != firmware::CHIP_ESP32C5 {
+                anyhow::bail!("the TRMNL Frame is an ESP32-C5 board, but the firmware is for another chip");
+            }
+            let b = board::trmnl_frame::TrmnlFrame::new();
+            let frame = b.panel.frame();
+            let (w, h) = (devices::frame_epd::WIDTH as u32, devices::frame_epd::HEIGHT as u32);
+            (Box::new(b), frame, mock_trmnl::Panel::new(mock_trmnl::Inks::Spectra6, w, h))
         }
         None if parallel_spec.is_some() => {
             let spec = parallel_spec.unwrap();
@@ -367,6 +377,9 @@ fn main() -> Result<()> {
         }
         firmware::CHIP_ESP32C5 => {
             let mut m = soc::esp32c5::Esp32c5::new(&rom, flash, board, apps, elf_search, &cli.trace)?;
+            if frame_board {
+                m.set_psram_size(board::trmnl_frame::PSRAM_BYTES);
+            }
             if let Some(mac) = cli.mac {
                 m.set_mac(mac);
             }

@@ -3,6 +3,7 @@
 
 pub mod parallel_byod;
 pub mod spi_epd;
+pub mod trmnl_frame;
 pub mod trmnl_x;
 
 use crate::savepoint::{StateReader, StateWriter};
