@@ -186,6 +186,12 @@ impl Esp32c5 {
         Ok(m)
     }
 
+    /// The module's PSRAM (default [`bus::PSRAM_SIZE`]): 2, 4 or 8 MB, which its read-ID
+    /// answer reports to the firmware's PSRAM driver.
+    pub fn set_psram_size(&mut self, bytes: usize) {
+        self.bus.psram = vec![0u8; bytes].into_boxed_slice();
+    }
+
     /// Set the factory MAC (eFuse) and restart from power-on.
     pub fn set_mac(&mut self, mac: [u8; 6]) {
         self.bus.p.mac = mac;

@@ -20,7 +20,8 @@ firmware was built with: the `-<env>` in the image's file name (`FW1.8.17-trmnl.
 - **Custom firmware**: a local image (setting the board from its name where it can), the board,
   and hot reload.
 
-Both also take the MAC and whether to erase the flash. The window offers the last choice again,
+Both also take the MAC, whether to erase the flash and, for a board with a microSD slot (the
+Frame), a folder to copy onto a new [SD card](#sd-cards). The window offers the last choice again,
 apart from erasing (kept in `trmnl-sim/preferences.json` in your config directory).
 The firmware's post-build steps write the image and its ELF; envs without a merge step in
 the firmware's `platformio.ini` (e.g. `trmnl_test`, `local`, `WAVESHARE_397`) have none.
@@ -32,6 +33,7 @@ TRMNL devices:
 - `TRMNL_X`
 - `trmnl_gen2`
 - `trmnl_gen2_4clr`
+- `trmnl_frame`
 
 BYOD boards (the firmware's other `device_list[]` rows):
 
@@ -101,6 +103,7 @@ cargo build --release
 ./target/release/trmnl-sim ../trmnl-firmware/.pio/build/TRMNL_X/FW1.8.17-TRMNL_X.bin   # TRMNL X
 ./target/release/trmnl-sim ../trmnl-firmware/.pio/build/seeed_reTerminal_E1002/FW1.8.17-seeed_reTerminal_E1002.bin  # reTerminal E1002
 ./target/release/trmnl-sim ../trmnl-firmware/.pio/build/trmnl_gen2/FW1.8.17-trmnl_gen2.bin   # TRMNL OG gen 2 (ESP32-C5)
+./target/release/trmnl-sim ../trmnl-firmware/.pio/build/trmnl_frame/FW1.8.20-trmnl_frame.bin   # TRMNL Frame (ESP32-C5)
 ```
 
 The GUI's left utility panel has tabs for **Server** (the built-in mock server),
@@ -135,15 +138,17 @@ faults:
 | Internet down | `{"net": {"offline": true}}` | only the host is reachable, like `--offline` |
 | Cut connections | `{"net": {"tcp_cut": {"after_bytes": 20000, "stall": false, "port": 8080}}}` | new TCP connections get a RST (or stall) after N bytes towards the device |
 | Power loss | `{"power_loss": {"partition": "nvs", "op": "program", "nth": 3, "cut": "torn"}}` | one-shot power cut at the `nth` flash `op` (`any`, `program`, `erase`) in a partition or `range`; `cut`: `before`, `torn` (half written) or `after` |
-| I2C device absent | `{"i2c_absent": [85]}` | NACKs everything (X: `0x55` gauge, `0x44` touch bar, `0x20` expander, `0x68` PMIC, `0x18` accelerometer) |
-| Panel stuck | `{"panel_busy_stuck": true}` | OG/BWRY: BUSY held; X: the PMIC never reports power good, on its PWR_GOOD pin or in its register |
+| I2C device absent | `{"i2c_absent": [85]}` | NACKs everything (X: `0x55` gauge, `0x44` touch bar, `0x20` expander, `0x68` PMIC, `0x18` accelerometer; Frame: `0x20`/`0x21` expanders, `0x48` PMIC, `0x55` gauge) |
+| Panel stuck | `{"panel_busy_stuck": true}` | OG/BWRY/Frame: BUSY held; X: the PMIC never reports power good, on its PWR_GOOD pin or in its register |
 | Modem unresponsive | `{"modem_unresponsive": true}` | X: the modem ignores AT commands |
 | Modem AT errors | `{"modem_at_errors": ["AT+CWMODE"]}` | X: ERROR for AT commands starting with these |
 | Modem firmware version | `{"modem_fw_version": "0.9.0"}` | X: `AT+FWVER?` reports this whatever image is flashed |
 | Modem flash failure | `{"modem_flash_fail_after": 1048576}` | X: flashing the modem fails after this many bytes, leaving it half written (it no longer boots) |
 | Chip temperature | `{"chip_temp_c": 60}` | the on-chip sensor reads this instead of 25 °C |
-| Fuel gauge | `{"gauge_reset": true}` | X: the BQ27427 has a power-on reset (once) |
+| Fuel gauge | `{"gauge_reset": true}` | X, Frame: the BQ27427 has a power-on reset (once) |
 | Touch bar | `{"touch_bar": "reset"}` | X: the IQS323 resets (once); `"lockup"`, `"ati_error"` |
+| SD card write-protected | `{"sd_write_protected": true}` | Frame: the card refuses every write (data response 0x0D, WP_VIOLATION in CMD13) |
+| SD card unresponsive | `{"sd_unresponsive": true}` | Frame: the card never drives MISO, as if the slot were empty |
 
 `POST /faults` merges (`null` clears one) and `DELETE /faults` clears all. Faults are the
 environment, not device state: save points don't record them. Network faults also apply to
@@ -188,6 +193,47 @@ flashed here, like the firmware the first units shipped with), and a flash that 
 or half written (see the `modem_flash_fail_after` fault) doesn't boot, so the modem stays
 silent until it is flashed again. For a modem firmware update, serve the image from the
 host and point the firmware's URL at it with `--dns` (and `--host-port`).
+
+**The TRMNL Frame** (`trmnl_frame`, the firmware's lib/frame) is an ESP32-C5 module with
+4 MB of PSRAM driving a 31.5" 2560x1440 Spectra 6 panel through eight E Ink E2803
+controllers, one band of the image each, on one SPI bus. Their chip selects, reset and 3.3 V
+supply, the panel's power switches, the charger's status lines and the RGB LED are on two
+TCA9555 I/O expanders (I2C 0x20, 0x21), which GPIO24 powers; an IST9201 PMIC (0x48, PG
+following its EN pin) makes the panel's high voltages, and a BQ27427 gauge (0x55) measures the
+battery. A refresh changes the glass only if the controllers were powered on and the PMIC's
+rails are up. With the panel's own waveform it is the color refresh of the other Spectra 6
+panels (about 19 s); after the firmware loads one (its 4 s fast mode for the loading and
+message screens), the refresh takes as long as that waveform's timeline and every pixel ends as
+its last drive phase leaves it, so the fast mode shows black and white only. GPIO0 is the
+button; BTN3 (GPIO4) and BTN4 (GPIO1) only wake the device: the window has them next to the
+main button, and `POST /button {"down": true, "button": "BTN4"}` holds one. The LED's color
+(cathodes on the expander pulled low) is `led` in `/status` and glows next to the buttons in
+the window. The window draws the Frame as a picture frame, the same bezel on all four sides, in
+oak by default (walnut, black and white in the Display section).
+
+### SD cards
+
+The Frame has a microSD slot on its panel's SPI bus, selected by expander 1's pin 8 (the
+firmware's `FrameSDInit`, lib/frame/src/epd.cpp, drives it low and passes the Arduino SD
+library a dummy CS). The card is an SDHC card in SPI mode (`src/devices/sd_card.rs`): the
+library's whole set (CMD0/8/58, ACMD41, CSD v2, CMD13, single and multi block reads and
+writes, ACMD22/23) with CRCs checked once CMD59 turns them on. The slot is empty unless a card
+is put in:
+
+- `--sd-card 256M` (or `POST /sdcard {"inserted": true, "size_mb": 256}`, or the window's SD
+  tab): a new card formatted as the SD Association's formatter would, one FAT partition (FAT16
+  below 512 MiB, else FAT32) at 4 MiB;
+- `--sd-card <folder>` (`"dir"`, the SD tab's *Insert folder…*, the launcher's *SD card*): a new card with a copy of a
+  host folder's files and subfolders, sized to fit them (dotfiles are skipped);
+- `--sd-card card.img` (`"image"`, *Insert image…*): a copy of a raw card image, from *Save
+  image…* or `POST /sdcard/export {"path": "card.img"}`, or `dd` of a real card. The file is
+  never changed.
+
+Cards are sparse in memory, so a 32 GiB one costs only the blocks written. `GET /sdcard` lists
+the files, `PUT /sdcard/file?path=/a.bmp` writes one (creating its directories),
+`GET /sdcard/file?path=` reads one and `DELETE` removes it; the window's SD tab does the same.
+The firmware caches the FAT it has mounted, so change files while it sleeps or before it
+mounts the card. Save points keep the card and its contents.
 
 ### USB Ethernet
 
@@ -256,7 +302,7 @@ the current one.
 | `--elf-dir DIR` | Also look here for the ELF of a build an OTA update installs (repeatable; see [HLE and OTA](#architecture)) |
 | `--seconds S` | Stop after S seconds of virtual time |
 | `--screenshot PNG` | Save the display when the run ends |
-| `--screenshot-frame COLOR` | Put `--screenshot` inside the device frame: `black` or `white` |
+| `--screenshot-frame COLOR` | Put `--screenshot` inside the device frame: `black`, `white`, `oak` or `walnut` |
 | `--panel-rev HEX` | What the panel's REV command returns (the `Panel-Rev` header) |
 | `--rom PATH` | ROM ELF for the build's chip (or `$TRMNL_SIM_ROM`) |
 | `--trace f1,f2` | Log every call to these firmware functions |
@@ -274,6 +320,7 @@ the current one.
 | `--wifi-networks JSON` | Access points in range, replacing the defaults (`ssid`, `password`, `rssi`, `channel`, `open`, `internet`, `enterprise`) |
 | `--ethernet[=JSON]` | ESP32-S3: a [USB Ethernet](#usb-ethernet) adapter in the USB port from the start; JSON as for `POST /ethernet` (`{"link": false}`, `{"dhcp": false}`) |
 | `--faults JSON` | Inject [faults](#fault-injection) from the start (repeatable, merged) |
+| `--sd-card SIZE\|DIR\|IMAGE` | Frame: an [SD card](#sd-cards) in the slot: new (`256M`, `2G`), a copy of a folder's files, or a copy of a raw image |
 
 The default networks are **TRMNL-Sim** (any password) and **Neighbors WiFi** (`hunter2hunter2`);
 **TRMNL-Sim-5G** (channel 36) is seen only by 5 GHz radios (the C5 and the X's modem, which
@@ -457,7 +504,7 @@ build; restoring onto another build, or saving mid-refresh, is refused.
 | | |
 |---|---|
 | `GET /status` | state, virtual time, display busy and refresh count, WiFi/IP, USB Ethernet adapter, portal URL, boot count, … |
-| `POST /button {"down": bool}` | hold or release the button |
+| `POST /button {"down": bool}` | hold or release the button; `"button": "BTN3"` one of the board's others (`board.extra_buttons` in `/status`) |
 | `POST /press {"ms": N}` | press for N virtual ms; returns after release (`"count": 2, "gap_ms": 150`: a double click) |
 | `POST /touch {"zone": "left"\|"center"\|"right", "ms": N}` | TRMNL X touch bar tap (`"down": true/false`: hold / lift a finger) |
 | `POST /gesture {"gesture": "swipe_next"\|"swipe_back"\|"flick_next"\|"flick_back"}` | TRMNL X slide (slide mode only) |
@@ -471,7 +518,7 @@ build; restoring onto another build, or saving mid-refresh, is refused.
 | `POST /debug` | dump CPU state, backtrace, FreeRTOS task and board diagnostics to the console |
 | `GET /console?since=N` | serial lines with absolute indices |
 | `POST /wait {...}` | block on conditions (console, state, refreshes, WiFi, portal, `sim_time_s`: virtual time has got there), `timeout_s`, `settle_ms`; 408 on timeout, 409 if the CPU halted |
-| `GET /screenshot[?x=&y=&w=&h=]` | grayscale PNG (0 = ink); RGB on color panels. `?frame=black` or `?frame=white` gives the whole screen inside the device frame, as RGBA |
+| `GET /screenshot[?x=&y=&w=&h=]` | grayscale PNG (0 = ink); RGB on color panels. `?frame=black`, `white`, `oak` or `walnut` gives the whole screen inside the device frame, as RGBA |
 | `POST /screenshot/compare?tolerance=&max_ratio=[&x=&y=&w=&h=]` | PNG body in; `{"match", "diff_pixels", "diff_ratio"}` |
 | `GET /mock` | built-in mock server state |
 | `POST /mock/start {"port": N}`, `/mock/stop` | start (returns `device_url`) or stop it |
@@ -492,6 +539,10 @@ build; restoring onto another build, or saving mid-refresh, is refused.
 | `GET /memcheck` | with `--memcheck`: violations, suppressed ones, heap statistics, stack marks |
 | `GET /faults` | injected faults, power losses, flash counts, the partition table |
 | `POST /faults {...}`, `DELETE /faults` | merge [faults](#fault-injection); clear them all |
+| `GET /sdcard` | the [SD card](#sd-cards) slot: whether a card is in, its size, block reads and writes, its files |
+| `POST /sdcard {"inserted": bool, "size_mb": N, "dir": str, "image": str}` | insert a new card, one with a copy of a folder's files, or a copy of an image; `false` ejects |
+| `GET /sdcard/file?path=`, `PUT /sdcard/file?path=`, `DELETE /sdcard/file?path=` | read (base64 in JSON), write (the raw body) or delete a file on the card |
+| `POST /sdcard/export {"path": str}` | save the card as a raw image |
 | `POST /mcp` | the [MCP server](#mcp-server) |
 
 The endpoints are listed once, in `crates/sim-control/src/endpoints.rs`: the HTTP server
@@ -650,10 +701,12 @@ trmnl-sim (bin)        CLI, runner (pacing, power states, commands)
 ├─ periph/             IP blocks shared by chips (SYSTIMER, I2C engine, SHA, AES/RSA math, EC math,
 │                      the DWC2 USB OTG host controller)
 ├─ board/              what's wired to the pins (spi_epd.rs: OG, BWRY and SPI-panel BYOD boards;
-│                      trmnl_x.rs; parallel_byod.rs: PaperS3, T5 Pro); Board trait
-├─ devices/            e-paper controllers (UC8179/UC81xx, SSD16xx, dual-CS, parallel), SPI NOR flash,
-│                      ESP-AT modem, I2C chips (TCA9535, TPS65185, IQS323, BQ27427, BMA530, BQ27220,
-│                      AXP2101, M5Stack PY32 and M5IOE1), USB devices (the RTL8153 Ethernet adapter)
+│                      trmnl_x.rs; trmnl_frame.rs; parallel_byod.rs: PaperS3, T5 Pro); Board trait
+├─ devices/            e-paper controllers (UC8179/UC81xx, SSD16xx, dual-CS, parallel, the Frame's eight
+│                      E2803s), SPI NOR flash, ESP-AT modem, I2C chips (TCA9535/TCA9555, TPS65185,
+│                      IST9201, IQS323, BQ27427, BMA530, BQ27220, AXP2101, M5Stack PY32 and M5IOE1),
+│                      USB devices (the RTL8153 Ethernet adapter), SPI-mode SD cards with FAT
+│                      volumes (sd_card.rs)
 ├─ coverage/           executed-instruction bitmaps, DWARF line mapping, lcov output
 ├─ hle/                ESP-IDF function replacements by ELF symbol (WiFi driver, sleep,
 │                      ADC), ISA-neutral; hooks can call back into guest code or wrap it
@@ -687,7 +740,8 @@ found this way.
 ## Limitations
 
 - ESP32-C3, ESP32-S3 and ESP32-C5 only (no classic ESP32). BYOD boards model what the
-  firmware uses: no SD cards, touch panels or power latches; charging only on the X and gen 2.
+  firmware uses: no SD cards (only the Frame's slot), touch panels or power latches; charging only on the X, gen 2 and
+  Frame.
 - ESP32-C5: no ADC (HLE'd through `analogRead*`), LP core or PARLIO RX; the ECDSA accelerator
   only verifies; no WiFi 6 details or BLE.
 - WiFi is modelled at the IDF driver API, not 802.11: signal, roaming and power save are canned.
@@ -701,6 +755,12 @@ found this way.
   up, a connection only works over the interface that opened it.
 - TRMNL X: the accelerometer gives raw samples only (no orientation engine or INT1); the
   modem does station mode and HTTP GET only.
+- TRMNL Frame: the E2803's register values and read answers are what the firmware needs (its
+  status, temperature, power and VCOM reads), not a datasheet's; the LED's PWM brightness (it
+  shows full on) and
+  the expanders' interrupt lines are not modelled; the power rails' order and timing are not
+  checked (only the PMIC's PG). SD cards are SPI mode only (no SDMMC host or 4-bit bus), with
+  no card-detect switch, instant writes and no erase commands.
 - Timing counts instructions (1 per cycle), not cycles; flash operations are instant.
 - The e-paper model is exact in pixels but approximate in grays and ghosting; the 4-color
   refresh is a fixed frame sequence.

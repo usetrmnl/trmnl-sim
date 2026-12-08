@@ -11,6 +11,7 @@ mod launcher;
 mod portal;
 mod preferences;
 mod releases;
+mod sdcard;
 mod server;
 mod touch;
 
@@ -110,6 +111,8 @@ enum LeftTab {
     Faults,
     Nvs,
     Bluetooth,
+    /// Only on a board with a microSD slot.
+    SdCard,
     /// Only while the device's setup portal is up.
     Portal,
 }
@@ -119,6 +122,7 @@ impl LeftTab {
         match self {
             LeftTab::Server => "Server",
             LeftTab::Bluetooth => "BLE",
+            LeftTab::SdCard => "SD",
             LeftTab::Faults => "Faults",
             LeftTab::Nvs => "NVS",
             LeftTab::Portal => "Portal",
@@ -129,6 +133,7 @@ impl LeftTab {
         match self {
             LeftTab::Server => "The built-in TRMNL server: serve your own images to the device",
             LeftTab::Bluetooth => "The mock Bluetooth controller: advertisement and a manual central",
+            LeftTab::SdCard => "The microSD card slot: insert or eject a card, edit its files",
             LeftTab::Faults => "Network, flash and hardware faults",
             LeftTab::Nvs => "Saved firmware preferences in live NVS flash",
             LeftTab::Portal => "The device's WiFi setup page",
@@ -172,6 +177,10 @@ struct ButtonState {
     last_gap: Option<Duration>,
     mouse_held: bool,
     space_held: bool,
+    /// The board's extra buttons we last sent as held (bit n = button n).
+    extra_down: u32,
+    /// Where the extra buttons were drawn last (for tests).
+    extra_rects: Vec<Rect>,
 }
 
 struct Notice {
@@ -187,11 +196,13 @@ struct SimApp {
     console: ConsoleView,
     show_console: bool,
     preferences: preferences::PreferencesPanel,
+    sd_card: sdcard::SdCardPanel,
     bluetooth: bluetooth::BluetoothPanel,
     zoom: Zoom,
     /// The user picked a zoom preset (disables the initial auto-fit fallback).
     zoom_user_set: bool,
-    white_bezel: bool,
+    /// The bezel color picked, or None for the board's own (`BoardInfo::default_bezel`).
+    bezel: Option<sim_api::Bezel>,
     /// Saved screenshots show the panel inside the device frame.
     screenshot_frame: bool,
     /// Show the panel's refresh flashes (boards with `has_refresh_flashing`).
@@ -235,10 +246,11 @@ impl SimApp {
             h,
             show_console: true,
             preferences: preferences::PreferencesPanel::default(),
+            sd_card: sdcard::SdCardPanel::default(),
             bluetooth: bluetooth::BluetoothPanel::default(),
             zoom: if opts.scale > 0.0 { Zoom::Fixed(opts.scale) } else { Zoom::Fit },
             zoom_user_set: false,
-            white_bezel: false,
+            bezel: None,
             screenshot_frame: true,
             refresh_flashing: true,
             touch: TouchInput::default(),
@@ -271,6 +283,15 @@ impl SimApp {
         b
     }
 
+    fn bezel(&self) -> sim_api::Bezel {
+        self.bezel.unwrap_or(self.status.board.default_bezel)
+    }
+
+    #[cfg(test)]
+    fn extra_button_rect(&self, i: usize) -> Option<Rect> {
+        self.button.extra_rects.get(i).copied()
+    }
+
     fn is_sleeping(&self) -> bool {
         matches!(self.status.state, RunState::DeepSleep { .. } | RunState::LightSleep { .. })
     }
@@ -283,10 +304,13 @@ impl SimApp {
     /// marks a tab with something live: the mock server running, the firmware advertising or
     /// a central connected, a fault on.
     fn left_tabs(&mut self, ui: &mut Ui) {
-        let tabs = [LeftTab::Server, LeftTab::Faults, LeftTab::Nvs, LeftTab::Bluetooth, LeftTab::Portal];
+        let tabs =
+            [LeftTab::Server, LeftTab::Faults, LeftTab::Nvs, LeftTab::Bluetooth, LeftTab::SdCard, LeftTab::Portal];
         let (has_server, has_portal) = (self.server.is_some(), self.portal.is_some());
+        let has_sd_slot = self.status.board.has_sd_slot;
         let available = |t: &LeftTab| match t {
             LeftTab::Server => has_server,
+            LeftTab::SdCard => has_sd_slot,
             LeftTab::Portal => has_portal,
             _ => true,
         };
@@ -296,6 +320,7 @@ impl SimApp {
                 LeftTab::Server => self.server.as_ref().is_some_and(|s| s.is_running()),
                 LeftTab::Bluetooth => self.status.bluetooth.advertising || self.status.bluetooth.connection.is_some(),
                 LeftTab::Faults => self.faults_on(),
+                LeftTab::SdCard => self.status.sd_card.inserted,
                 LeftTab::Nvs | LeftTab::Portal => false,
             };
             let label = if starred { format!("{}*", tab.label()) } else { tab.label().to_string() };
@@ -440,8 +465,7 @@ impl SimApp {
         let path = rfd::FileDialog::new().set_file_name(&name).add_filter("PNG image", &["png"]).save_file();
         let Some(path) = path else { return };
         let (width, height, color, data) = if self.screenshot_frame {
-            let bezel = if self.white_bezel { sim_api::Bezel::White } else { sim_api::Bezel::Black };
-            let (w, h, data) = frame.framed(self.board().has_touchbar, bezel);
+            let (w, h, data) = frame.framed(self.board().body_shape(), self.bezel());
             (w, h, png::ColorType::Rgba, data)
         } else {
             let (w, h, channels, data) = frame.viewer(None);
@@ -779,10 +803,16 @@ impl SimApp {
                     self.zoom_user_set = true;
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Bezel");
-                ui.selectable_value(&mut self.white_bezel, false, "Black");
-                ui.selectable_value(&mut self.white_bezel, true, "White");
+                let current = self.bezel();
+                for b in sim_api::Bezel::ALL {
+                    let name = b.name();
+                    let label = name[..1].to_uppercase() + &name[1..];
+                    if ui.selectable_label(current == b, label).clicked() {
+                        self.bezel = Some(b);
+                    }
+                }
             });
             if self.board().has_refresh_flashing
                 && ui
@@ -813,7 +843,7 @@ impl SimApp {
         let ctx = ui.ctx().clone();
         let avail = ui.available_size();
         let scr = self.screen.size();
-        let geom = Geometry::new(scr, board.has_touchbar);
+        let geom = Geometry::new(scr, board.body_shape());
         // Held another way round, the device is drawn turned.
         let turn = if board.has_accelerometer {
             Turn(Pending::resolve(&mut self.pose_pending, self.status.pose).quarter_turns())
@@ -844,12 +874,14 @@ impl SimApp {
         let ppp = ctx.pixels_per_point();
         let nearest = zoom * ppp >= 0.999;
         self.screen.update(&ctx, nearest);
+        let bezel = self.bezel();
+        self.screen.prepare_bezel(&ctx, &geom, bezel);
 
         let body = geom.body(scr) * zoom;
         let snap_v = |v: Vec2| (v * ppp).round() / ppp;
         let local = Rect::from_min_size(Pos2::ZERO, snap_v(body));
         let dev = turn.size(local.size()) + Vec2::new(0.0, caption);
-        let below_w = if below { BELOW_W } else { 0.0 };
+        let below_w = if below { BELOW_W + extras_width(&board) } else { 0.0 };
         let group = Vec2::new(dev.x.max(below_w), dev.y + gap + below_h);
         let content = group + Vec2::splat(2.0 * PAD);
 
@@ -890,16 +922,17 @@ impl SimApp {
                     zones[i] = self.zone_vis(i, resp.hovered());
                 }
             }
-            let look = Look { white_bezel: self.white_bezel, zones, accent: ui.visuals().selection.bg_fill };
+            let look = Look { bezel, zones, accent: ui.visuals().selection.bg_fill };
             self.screen.paint(&turned, body_rect, zoom, &geom, &look);
 
             if below {
                 let row = Rect::from_min_size(
-                    Pos2::new(g.center().x - BELOW_W / 2.0, g.min.y + dev.y + GAP),
-                    Vec2::new(BELOW_W, BELOW_H),
+                    Pos2::new(g.center().x - below_w / 2.0, g.min.y + dev.y + GAP),
+                    Vec2::new(below_w, BELOW_H),
                 );
                 if board.has_button {
                     self.physical_button(ui, row);
+                    self.extras(ui, row, &board);
                 } else {
                     self.touch_row(ui, row);
                 }
@@ -989,6 +1022,57 @@ impl SimApp {
                 FontId::proportional(10.0),
                 v.weak_text_color(),
             );
+        }
+    }
+
+    /// The board's other buttons and its LED, between the main button and the hold timer.
+    fn extras(&mut self, ui: &mut Ui, area: Rect, board: &BoardInfo) {
+        let v = ui.visuals().clone();
+        let painter = ui.painter().clone();
+        let mut x = area.min.x + MAIN_BUTTON_W;
+        let cy = area.center().y - 6.0;
+        let dia = EXTRA_DIA;
+        for (i, name) in board.extra_buttons.iter().enumerate().take(32) {
+            let center = Pos2::new(x + EXTRA_STEP / 2.0, cy);
+            let hit = Rect::from_center_size(center, Vec2::splat(dia + 4.0));
+            self.button.extra_rects.truncate(i);
+            self.button.extra_rects.push(hit);
+            let resp = ui
+                .interact(hit, ui.id().with(("extra_button", i)), Sense::click_and_drag())
+                .on_hover_text(format!("The device's {name} button: hold it down with the mouse."));
+            let held = resp.is_pointer_button_down_on();
+            let bit = 1u32 << i;
+            if held != (self.button.extra_down & bit != 0) {
+                self.button.extra_down ^= bit;
+                self.send(Command::ExtraButton { index: i, down: held });
+            }
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let pressed = held || self.status.extra_buttons_down & bit != 0;
+            paint_round_button(&painter, &v, center, dia, pressed, resp.hovered());
+            painter.text(
+                Pos2::new(center.x, cy + dia / 2.0 + 5.0),
+                Align2::CENTER_TOP,
+                name,
+                FontId::proportional(11.0),
+                v.weak_text_color(),
+            );
+            x += EXTRA_STEP;
+        }
+        if board.has_led {
+            let center = Pos2::new(x + LED_W / 2.0, cy);
+            paint_led(&painter, &v, center, self.status.led);
+            painter.text(
+                Pos2::new(center.x, cy + dia / 2.0 + 5.0),
+                Align2::CENTER_TOP,
+                "LED",
+                FontId::proportional(11.0),
+                v.weak_text_color(),
+            );
+            let hit = Rect::from_center_size(center, Vec2::splat(dia));
+            ui.interact(hit, ui.id().with("led"), Sense::hover())
+                .on_hover_text(format!("The status LED: {}", led_name(self.status.led)));
         }
     }
 
@@ -1137,6 +1221,7 @@ impl eframe::App for SimApp {
                     LeftTab::Bluetooth => self.bluetooth.ui(ui, &self.h, &self.status.bluetooth),
                     LeftTab::Faults => self.faults_tab(ui),
                     LeftTab::Nvs => self.preferences.ui(ui, &self.h),
+                    LeftTab::SdCard => self.sd_card.ui(ui, &self.h, self.status.sd_card),
                     LeftTab::Portal => {
                         if let Some(p) = &mut self.portal {
                             p.ui(ui, frame);
@@ -1201,6 +1286,87 @@ impl eframe::App for SimApp {
 
 /// The row below the device (button or touch bar controls).
 const BELOW_W: f32 = 440.0;
+/// The main button and its labels, at the left of the row below the device.
+const MAIN_BUTTON_W: f32 = 150.0;
+/// Extra buttons and the LED, after it.
+const EXTRA_DIA: f32 = 30.0;
+const EXTRA_STEP: f32 = 48.0;
+const LED_W: f32 = 48.0;
+
+/// Room the extra buttons and the LED add to the row below the device.
+fn extras_width(board: &BoardInfo) -> f32 {
+    let n = board.extra_buttons.len().min(32) as f32 * EXTRA_STEP + if board.has_led { LED_W } else { 0.0 };
+    if n > 0.0 { n + 8.0 } else { 0.0 }
+}
+
+/// A round push button, lit with the accent color while pressed.
+fn paint_round_button(
+    painter: &egui::Painter,
+    v: &egui::Visuals,
+    center: Pos2,
+    dia: f32,
+    pressed: bool,
+    hovered: bool,
+) {
+    let (base, ring) = if v.dark_mode {
+        (Color32::from_rgb(0x3a, 0x3b, 0x3f), Color32::from_rgb(0x5a, 0x5c, 0x62))
+    } else {
+        (Color32::from_rgb(0xe4, 0xe3, 0xde), Color32::from_rgb(0xb8, 0xb6, 0xaf))
+    };
+    let accent = v.selection.bg_fill;
+    let fill = if pressed {
+        accent
+    } else if hovered {
+        base.lerp_to_gamma(accent, 0.18)
+    } else {
+        base
+    };
+    let offset = if pressed { Vec2::new(0.0, 1.5) } else { Vec2::ZERO };
+    if !pressed {
+        painter.circle_filled(center + Vec2::new(0.0, 2.0), dia / 2.0, Color32::from_black_alpha(45));
+    }
+    painter.circle_filled(center + offset, dia / 2.0, fill);
+    painter.circle_stroke(center + offset, dia / 2.0, Stroke::new(1.5, ring));
+}
+
+/// An LED dome: lit, a bright core in its color with a soft glow around it; off, dark glass.
+fn paint_led(painter: &egui::Painter, v: &egui::Visuals, center: Pos2, rgb: [u8; 3]) {
+    let r = 7.0;
+    let lit = rgb.iter().any(|&c| c > 0);
+    if lit {
+        let [cr, cg, cb] = rgb;
+        // Halo: stacked translucent discs, fading outwards (additive enough on either theme).
+        for k in (1..=10).rev() {
+            let t = k as f32 / 10.0;
+            let alpha = (1.0 - t).powf(1.4) * 70.0;
+            let c = Color32::from_rgba_unmultiplied(cr, cg, cb, alpha as u8);
+            painter.circle_filled(center, r + t * 24.0, c);
+        }
+        painter.circle_filled(center, r, Color32::from_rgb(cr, cg, cb));
+        // The hot center washes out toward white.
+        let core = Color32::from_rgb(cr.max(200), cg.max(200), cb.max(200));
+        painter.circle_filled(center, r * 0.45, core);
+    } else {
+        let off = if v.dark_mode { Color32::from_rgb(0x26, 0x27, 0x2a) } else { Color32::from_rgb(0x9a, 0x99, 0x94) };
+        painter.circle_filled(center, r, off);
+        painter.circle_filled(center + Vec2::new(-2.0, -2.0), 2.0, Color32::from_white_alpha(70));
+    }
+    painter.circle_stroke(center, r, Stroke::new(1.0, Color32::from_black_alpha(90)));
+}
+
+/// What the LED shows, as words.
+fn led_name(rgb: [u8; 3]) -> &'static str {
+    match rgb.map(|c| c > 0) {
+        [false, false, false] => "off",
+        [true, false, false] => "red",
+        [false, true, false] => "green",
+        [false, false, true] => "blue",
+        [true, true, false] => "yellow",
+        [true, false, true] => "magenta",
+        [false, true, true] => "cyan",
+        [true, true, true] => "white",
+    }
+}
 const BELOW_H: f32 = 68.0;
 
 /// The right-hand part of the row below the device, holding the hold timer.
@@ -1527,6 +1693,52 @@ mod render_tests {
     }
 
     #[test]
+    fn sd_tab_inserts_a_card_and_lists_its_files() {
+        use egui_kittest::kittest::Queryable;
+        use sim_api::{SdCardOperation as Op, SdCardReply as Reply};
+        let (mut h, ports) = harness(800, 480, BoardInfo::default(), false);
+        h.run_steps(3);
+        assert!(h.query_by_label("SD").is_none(), "no slot, no tab");
+        ports.status.lock().board.has_sd_slot = true;
+        h.run_steps(3);
+        h.get_by_label("SD").click();
+        h.run_steps(3);
+        h.get_by_label("Insert new card").click();
+        h.run_steps(3);
+        let reply = ports
+            .commands
+            .try_iter()
+            .find_map(|c| match c {
+                Command::SdCard { operation: Op::InsertBlank { bytes }, reply } => Some((bytes, reply)),
+                _ => None,
+            })
+            .map(|(bytes, reply)| {
+                assert_eq!(bytes, 256 << 20);
+                reply
+            })
+            .expect("Insert sends a new card");
+        reply.send(Ok(Reply::Done)).unwrap();
+        ports.status.lock().sd_card = sim_api::SdCardStatus { inserted: true, bytes: 256 << 20, reads: 3, writes: 0 };
+        h.run_steps(3);
+        h.get_by_label("Inserted a new 256 MiB card");
+        let reply = ports
+            .commands
+            .try_iter()
+            .find_map(|c| match c {
+                Command::SdCard { operation: Op::List, reply } => Some(reply),
+                _ => None,
+            })
+            .expect("a card in the slot is listed");
+        let file = |path: &str, size, dir| sim_api::SdFile { path: path.into(), size, dir };
+        reply.send(Ok(Reply::Files(vec![file("/images", 0, true), file("/images/a.bmp", 1536, false)]))).unwrap();
+        h.run_steps(3);
+        h.get_by_label("/images/a.bmp");
+        h.get_by_label("1.5 KiB");
+        h.get_by_label("SD*");
+        save(&mut h, "sdcard");
+    }
+
+    #[test]
     fn portal_tab_follows_the_portal() {
         use egui_kittest::kittest::Queryable;
         let (mut h, ports) = harness(800, 480, BoardInfo::default(), false);
@@ -1612,6 +1824,54 @@ mod render_tests {
         save(&mut h, "x_touch_left");
         let cmds: Vec<String> = ports.commands.try_iter().map(|c| format!("{c:?}")).collect();
         assert!(cmds.iter().any(|c| c == &format!("{:?}", Command::TouchDown(TouchZone::Left))), "{cmds:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn render_frame() {
+        use egui_kittest::kittest::Queryable;
+        let board = BoardInfo {
+            name: "TRMNL Frame".into(),
+            has_button: true,
+            has_dock: true,
+            even_bezel: true,
+            default_bezel: sim_api::Bezel::Oak,
+            extra_buttons: vec!["BTN3".into(), "BTN4".into()],
+            has_led: true,
+            ..Default::default()
+        };
+        // The Frame's 16:9 at half size: the test renderer's textures stop at 2048 pixels.
+        let (mut h, ports) = harness(1280, 720, board, false);
+        ports.status.lock().led = [0, 0, 255];
+        h.run_steps(3);
+        save(&mut h, "frame_oak");
+        // Holding BTN4 with the mouse holds the board's button 1.
+        let btn = h.state().extra_button_rect(1).expect("BTN4 on screen");
+        h.hover_at(btn.center());
+        h.event(egui::Event::PointerButton {
+            pos: btn.center(),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        h.run_steps(2);
+        ports.status.lock().led = [0, 255, 0];
+        h.run_steps(2);
+        save(&mut h, "frame_btn4_held");
+        h.event(egui::Event::PointerButton {
+            pos: btn.center(),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        h.run_steps(2);
+        let cmds: Vec<String> = ports.commands.try_iter().map(|c| format!("{c:?}")).collect();
+        let down = format!("{:?}", Command::ExtraButton { index: 1, down: true });
+        let up = format!("{:?}", Command::ExtraButton { index: 1, down: false });
+        assert!(cmds.contains(&down) && cmds.contains(&up), "{cmds:?}");
+        h.get_by_label("Walnut").click();
+        h.run_steps(3);
+        save(&mut h, "frame_walnut");
     }
 
     #[test]

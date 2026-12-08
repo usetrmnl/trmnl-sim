@@ -1,5 +1,7 @@
 //! TI TCA9535 / NXP PCA9535 16-bit I/O expander (TRMNL X: 0x20), as driven by
-//! FastEPD's `bbepPCA9535*` helpers and the firmware's `bbep.io*()` calls.
+//! FastEPD's `bbepPCA9535*` helpers and the firmware's `bbep.io*()` calls. The same
+//! register set is the TI TCA9555 of the TRMNL Frame (0x20 and 0x21, [`Tca9535::tca9555`]),
+//! whose inputs have internal 100 kΩ pull-ups.
 //!
 //! Registers (command byte = register pointer, low 3 bits):
 //! 0/1 input port 0/1, 2/3 output, 4/5 polarity inversion, 6/7 configuration
@@ -67,6 +69,10 @@ const DEFAULT_EXTERNAL: u16 = 1 << pins::CHG_PG
     | 1 << pins::TPS_NINT;
 
 pub struct Tca9535 {
+    addr: u8,
+    /// The TRMNL X's wiring: the BAT_DET RC network on P0_7 and the TPS65185's PWR_GOOD
+    /// on P1_6 (see [`pins`]).
+    x_wiring: bool,
     ptr: u8,
     /// Next written byte is the command byte.
     expect_cmd: bool,
@@ -106,6 +112,8 @@ impl Default for Tca9535 {
 impl Tca9535 {
     pub fn new() -> Self {
         let mut t = Tca9535 {
+            addr: ADDR,
+            x_wiring: true,
             ptr: 0,
             expect_cmd: false,
             output: [0xff; 2],
@@ -125,11 +133,24 @@ impl Tca9535 {
         t
     }
 
+    /// A TCA9555 at `addr` with nothing board-specific on its pins: inputs nothing drives
+    /// read high (its pull-ups).
+    pub fn tca9555(addr: u8) -> Self {
+        let mut t = Self::new();
+        t.addr = addr;
+        t.x_wiring = false;
+        t.auto_pwr_good = false;
+        t.external = 0xffff;
+        t.last_read = t.raw_ports(0);
+        t
+    }
+
     /// Power-on reset (register defaults; external levels are kept).
     pub fn reset(&mut self, now: u64) {
         let (ext, decay, auto, delay) = (self.external, self.rc_decay_ns, self.auto_pwr_good, self.pwr_good_delay_ns);
-        let fault = self.pwr_good_fault;
+        let (fault, addr, x_wiring) = (self.pwr_good_fault, self.addr, self.x_wiring);
         *self = Self::new();
+        (self.addr, self.x_wiring) = (addr, x_wiring);
         self.pwr_good_fault = fault;
         self.external = ext;
         self.rc_decay_ns = decay;
@@ -201,6 +222,7 @@ impl Tca9535 {
             return self.out_bit(pin);
         }
         match pin {
+            _ if !self.x_wiring => self.external >> pin & 1 != 0,
             pins::BAT_DET => self.rc_high_until.is_some_and(|t| now < t),
             pins::TPS_PWR_GOOD if self.auto_pwr_good => {
                 !self.pwr_good_fault && self.pwrup_wakeup_since.is_some_and(|t| now >= t + self.pwr_good_delay_ns)
@@ -234,6 +256,9 @@ impl Tca9535 {
             4 | 5 => self.polarity[port] = v,
             _ => self.config[port] = v,
         }
+        if !self.x_wiring {
+            return;
+        }
         // BAT_DET released from driving high: the RC network starts discharging.
         if before_bat == (true, true) && !self.is_output(pins::BAT_DET) {
             self.rc_high_until = Some(now + self.rc_decay_ns);
@@ -265,7 +290,7 @@ impl Tca9535 {
 
 impl I2cDevice for Tca9535 {
     fn address(&self) -> u8 {
-        ADDR
+        self.addr
     }
 
     fn save_state(&self, w: &mut StateWriter) {

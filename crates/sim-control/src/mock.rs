@@ -177,7 +177,7 @@ pub(crate) fn route(
 }
 
 /// Decode `%XX` escapes and `+` in a query value.
-fn unescape(s: &str) -> String {
+pub(crate) fn unescape(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

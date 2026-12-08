@@ -927,7 +927,8 @@ impl C5Bus {
     // ---- SPI_MEM1: flash controller --------------------------------------------------------------
 
     /// A user command on SPI1 with CS1 selected (MISC: CS0_DIS set, CS1_DIS clear): the
-    /// quad PSRAM (an AP Memory 64 Mbit part, as on the ESP32-C5-WROOM-1 N16R8).
+    /// quad PSRAM (an AP Memory part: 64 Mbit as on the ESP32-C5-WROOM-1 N16R8, or 32 Mbit
+    /// on the N8R4).
     fn psram_command(&mut self) {
         const SPI1: u32 = SPIMEM1;
         let user = self.p.store_get(SPI1 + 0x18);
@@ -941,8 +942,12 @@ impl C5Bus {
             (0..mosi_n).map(|i| (self.p.store_get(SPI1 + 0x58 + 4 * (i as u32 / 4)) >> (8 * (i % 4))) as u8).collect();
         let size = self.psram.len();
         let rx: Vec<u8> = match opcode {
-            // MFID (AP), KGD, EID[47:40] = density 2 (64 Mbit) | EID[41] (not 2T mode)
-            0x9f => [0x0d, 0x5d, 0x42, 0x11, 0x22, 0x33].iter().copied().cycle().take(miso_n).collect(),
+            // MFID (AP), KGD, EID[47:40] = density in EID[47:45] (0: 16, 1: 32, 2: 64 Mbit) |
+            // EID[41] (not 2T mode)
+            0x9f => {
+                let density = (size >> 22).min(2) as u8;
+                [0x0d, 0x5d, density << 5 | 0x02, 0x11, 0x22, 0x33].iter().copied().cycle().take(miso_n).collect()
+            }
             0x02 | 0x38 => {
                 for (i, b) in mosi.iter().enumerate() {
                     self.psram[(addr + i) % size] = *b;

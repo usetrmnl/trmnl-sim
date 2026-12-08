@@ -51,6 +51,7 @@ pub mod faults;
 mod mcp;
 mod mock;
 mod preferences;
+mod sdcard;
 pub mod wifi;
 
 use std::net::SocketAddr;
@@ -160,6 +161,7 @@ fn route(h: &SimHandle, method: &Method, path: &str, q: &[(String, String)], bod
     let ok = || Ok(json_reply(200, json!({ "ok": true })));
     match (method, path) {
         (Method::Get | Method::Put | Method::Delete, "/preferences") => preferences::route(h, method, body),
+        (_, "/sdcard" | "/sdcard/file" | "/sdcard/export") => sdcard::route(h, method, path, q, body),
         (Method::Get, "/status") => Ok(json_reply(200, status_json(h))),
         (Method::Post, "/bluetooth/connect" | "/bluetooth/disconnect" | "/bluetooth/att" | "/bluetooth/receive") => {
             let b = body_json(body)?;
@@ -194,8 +196,19 @@ fn route(h: &SimHandle, method: &Method, path: &str, q: &[(String, String)], bod
             })
         }
         (Method::Post, "/button") => {
-            let down = body_json(body)?["down"].as_bool().ok_or("need {\"down\": bool}")?;
-            h.send(Command::Button(down));
+            let b = body_json(body)?;
+            let down = b["down"].as_bool().ok_or("need {\"down\": bool}")?;
+            match b["button"].as_str() {
+                None => h.send(Command::Button(down)),
+                Some(name) => {
+                    let extra = h.status.lock().board.extra_buttons.clone();
+                    let index = extra
+                        .iter()
+                        .position(|b| b.eq_ignore_ascii_case(name))
+                        .ok_or_else(|| format!("no button {name:?}: this board has {extra:?} besides its main one"))?;
+                    h.send(Command::ExtraButton { index, down });
+                }
+            }
             ok()
         }
         (Method::Post, "/press") => {
@@ -393,8 +406,8 @@ fn route(h: &SimHandle, method: &Method, path: &str, q: &[(String, String)], bod
             let png = match q.iter().find(|(k, _)| k == "frame") {
                 Some(_) if crop(q).is_some() => return Err("frame cannot be combined with a crop".into()),
                 Some((_, color)) => {
-                    let touchbar = h.status.lock().board.has_touchbar;
-                    let (w, hgt, px) = h.frame.lock().framed(touchbar, color.parse()?);
+                    let shape = h.status.lock().board.body_shape();
+                    let (w, hgt, px) = h.frame.lock().framed(shape, color.parse()?);
                     encode_png_channels(w, hgt, 4, &px)
                 }
                 None => {
@@ -465,6 +478,10 @@ fn status_json(h: &SimHandle) -> Value {
             "has_5ghz": st.board.has_5ghz,
             "has_refresh_flashing": st.board.has_refresh_flashing,
             "has_accelerometer": st.board.has_accelerometer,
+            "has_led": st.board.has_led,
+            "has_sd_slot": st.board.has_sd_slot,
+            "extra_buttons": st.board.extra_buttons,
+            "bezel": st.board.default_bezel.name(),
         },
         "docked": st.docked,
         "orientation": {
@@ -476,6 +493,13 @@ fn status_json(h: &SimHandle) -> Value {
         "touching": st.touching.map(|z| z.name()),
         "battery_mv": st.battery_mv,
         "button_down": st.button_down,
+        "extra_buttons_down": st.board.extra_buttons.iter().enumerate()
+            .filter(|(i, _)| st.extra_buttons_down >> i & 1 != 0).map(|(_, n)| n.clone()).collect::<Vec<_>>(),
+        "sd_card": st.board.has_sd_slot.then(|| json!({
+            "inserted": st.sd_card.inserted, "bytes": st.sd_card.bytes,
+            "reads": st.sd_card.reads, "writes": st.sd_card.writes,
+        })),
+        "led": st.board.has_led.then(|| format!("#{:02x}{:02x}{:02x}", st.led[0], st.led[1], st.led[2])),
         "bluetooth": {
             "active": st.bluetooth.active,
             "initialized": st.bluetooth.initialized,

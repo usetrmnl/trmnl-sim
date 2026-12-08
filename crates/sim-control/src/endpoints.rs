@@ -141,8 +141,11 @@ const PREF_KEY: [Param; 3] = [
 
 pub static ENDPOINTS: &[Endpoint] = &[
     ep(Method::Get, "/status", "status", "Simulator status: run state, virtual time, board capabilities, battery, WiFi/IP, portal URL, display busy and refresh count, boot count, firmware, faults, console line total."),
-    ep(Method::Post, "/button", "button", "Hold (down: true) or release (down: false) the device button.")
-        .params(&[body("down", Ty::Boolean, "true holds, false releases").required()]),
+    ep(Method::Post, "/button", "button", "Hold (down: true) or release (down: false) the device button, or one of the board's other buttons (status board.extra_buttons).")
+        .params(&[
+            body("down", Ty::Boolean, "true holds, false releases").required(),
+            body("button", Ty::String, "an extra button's name from board.extra_buttons (TRMNL Frame: BTN3, BTN4); default the main button"),
+        ]),
     ep(Method::Post, "/press", "press", "Press the button for ms of virtual time and return once released; count > 1 repeats it (a double click is count 2).")
         .params(&[
             body("ms", Ty::Integer, "hold time in virtual ms (default 100)"),
@@ -207,7 +210,7 @@ pub static ENDPOINTS: &[Endpoint] = &[
     ep(Method::Get, "/screenshot", "screenshot", "The screen as a PNG: grayscale with 0 = ink, 255 = paper; RGB on color panels.")
         .params(&[
             CROP[0], CROP[1], CROP[2], CROP[3],
-            query("frame", Ty::String, "black or white: the whole screen inside the device frame of that color, as RGBA (not with a crop)"),
+            query("frame", Ty::String, "black, white, oak or walnut: the whole screen inside the device frame of that color, as RGBA (not with a crop)"),
         ])
         .png(),
     ep(Method::Post, "/screenshot/compare", "screenshot_compare", "Compare the screen (or a crop of it) with a reference PNG of the same size.")
@@ -257,8 +260,27 @@ pub static ENDPOINTS: &[Endpoint] = &[
             body("touch_bar", Ty::Enum(&["reset", "lockup", "ati_error"]), "touch bar controller fault").nullable(),
             body("gauge_reset", Ty::Boolean, "the fuel gauge lost its state").nullable(),
             body("chip_temp_c", Ty::Number, "chip temperature sensor reading (°C)").nullable(),
+            body("sd_write_protected", Ty::Boolean, "the SD card refuses writes (write error, WP violation in its status)").nullable(),
+            body("sd_unresponsive", Ty::Boolean, "the SD card stops answering (MISO stays high)").nullable(),
         ]),
     ep(Method::Delete, "/faults", "faults_clear", "Clear all injected faults."),
+    ep(Method::Get, "/sdcard", "sdcard", "The microSD card slot (TRMNL Frame): whether a card is in, its size, blocks the firmware read and wrote, and its files (read from its FAT file system like a card reader would).") ,
+    ep(Method::Post, "/sdcard", "sdcard_set", "Insert a card (a new formatted one, one with a copy of a directory's files, or a copy of a raw image file) or eject it.")
+        .params(&[
+            body("inserted", Ty::Boolean, "true inserts a card, false ejects it").required(),
+            body("dir", Ty::String, "a directory on the simulator's machine: a new card with a copy of its files"),
+            body("image", Ty::String, "a raw card image on the simulator's machine to insert a copy of (default: a new card)"),
+            body("size_mb", Ty::Integer, "size of a new card in MiB (default 256; with dir, bigger if the files need it), formatted with one FAT partition"),
+        ]),
+    ep(Method::Get, "/sdcard/file", "sdcard_read_file", "Read a file from the SD card, as base64.")
+        .params(&[query("path", Ty::String, "path on the card, e.g. /images/a.png").required()]),
+    ep(Method::Put, "/sdcard/file", "sdcard_write_file", "Create or replace a file on the SD card (and the directories on its way). The firmware may not notice while it has the card mounted.")
+        .params(&[query("path", Ty::String, "path on the card, e.g. /images/a.png").required()])
+        .raw_body("the file's contents"),
+    ep(Method::Delete, "/sdcard/file", "sdcard_delete_file", "Delete a file or an empty directory from the SD card.")
+        .params(&[query("path", Ty::String, "path on the card").required()]),
+    ep(Method::Post, "/sdcard/export", "sdcard_export", "Write the whole SD card to a raw image file on the simulator's machine.")
+        .params(&[body("path", Ty::String, "absolute path of the image to write").required()]),
     ep(Method::Post, "/bluetooth/connect", "bluetooth_connect", "Connect a BLE central to the advertising firmware; returns a connection token."),
     ep(Method::Post, "/bluetooth/disconnect", "bluetooth_disconnect", "Disconnect the BLE central.")
         .params(&[CONNECTION]),

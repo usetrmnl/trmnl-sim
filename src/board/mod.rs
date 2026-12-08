@@ -3,6 +3,7 @@
 
 pub mod parallel_byod;
 pub mod spi_epd;
+pub mod trmnl_frame;
 pub mod trmnl_x;
 
 use crate::savepoint::{StateReader, StateWriter};
@@ -62,6 +63,16 @@ pub trait Board: Send {
     fn info(&self) -> sim_api::BoardInfo;
     /// Front-end inputs.
     fn set_button(&mut self, down: bool);
+    /// One of `BoardInfo::extra_buttons` held down or released.
+    fn set_extra_button(&mut self, _index: usize, _down: bool) {}
+    /// The microSD card slot (boards with `BoardInfo::has_sd_slot`).
+    fn sd_slot(&mut self) -> Option<&mut crate::devices::sd_card::SdSlot> {
+        None
+    }
+    /// The status LED's color as seen (boards with `BoardInfo::has_led`).
+    fn led(&self) -> [u8; 3] {
+        [0; 3]
+    }
     /// Finger down (true) or lifted (false) on a touch bar zone.
     fn set_touch(&mut self, _zone: sim_api::TouchZone, _down: bool) {}
     /// A swipe or flick along the touch bar; false if the board has none or the gesture

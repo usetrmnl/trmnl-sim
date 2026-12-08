@@ -135,6 +135,83 @@ pub struct BoardInfo {
     pub has_fuel_gauge: bool,
     /// An accelerometer (TRMNL X: BMA530 at 0x18) that reads the device's [`Pose`].
     pub has_accelerometer: bool,
+    /// The same bezel on all four sides (TRMNL Frame) instead of a chin below the screen.
+    pub even_bezel: bool,
+    /// The body's color as the device ships (front-ends may offer the others).
+    pub default_bezel: Bezel,
+    /// Buttons besides the main one (`has_button`), by name: `Command::ExtraButton` index
+    /// 0, 1, ... (TRMNL Frame: BTN3 on GPIO4 and BTN4 on GPIO1, which only wake the device).
+    pub extra_buttons: Vec<String>,
+    /// A status LED, whose color is `Status::led`.
+    pub has_led: bool,
+    /// A microSD card slot (`Command::SdCard`, `Status::sd_card`).
+    pub has_sd_slot: bool,
+}
+
+/// A file or directory on the SD card, with its path from the root ("/images/a.png").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SdFile {
+    pub path: String,
+    pub size: u64,
+    pub dir: bool,
+}
+
+/// The SD card slot (boards with `BoardInfo::has_sd_slot`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SdCardStatus {
+    pub inserted: bool,
+    /// The card's capacity.
+    pub bytes: u64,
+    /// Blocks the firmware read and wrote since the card went in.
+    pub reads: u64,
+    pub writes: u64,
+}
+
+/// Host-side SD card operations (`Command::SdCard`). File operations work on the card's
+/// FAT file system from outside, like a card reader: the firmware's own cached view of it
+/// may not notice changes made while it has the card mounted.
+#[derive(Debug, Clone)]
+pub enum SdCardOperation {
+    /// Insert a new card of this many bytes, formatted (an MBR, one FAT partition).
+    InsertBlank {
+        bytes: u64,
+    },
+    /// Insert a card holding this raw image (a copy: the file isn't changed).
+    InsertImage(std::path::PathBuf),
+    /// Insert a new formatted card (at least `bytes`, bigger if needed) with a copy of this
+    /// host directory's files and directories.
+    InsertDir {
+        dir: std::path::PathBuf,
+        bytes: u64,
+    },
+    Eject,
+    List,
+    ReadFile(String),
+    /// Create or replace a file (and its directories).
+    WriteFile(String, Vec<u8>),
+    /// Delete a file or an empty directory.
+    Remove(String),
+    /// Write the whole card to a raw image file.
+    Export(std::path::PathBuf),
+}
+
+#[derive(Debug, Clone)]
+pub enum SdCardReply {
+    Done,
+    Files(Vec<SdFile>),
+    Data(Vec<u8>),
+}
+
+impl BoardInfo {
+    pub fn body_shape(&self) -> BodyShape {
+        if self.has_touchbar {
+            BodyShape::TouchBar
+        } else if self.even_bezel {
+            BodyShape::Even
+        } else {
+            BodyShape::Chin
+        }
+    }
 }
 
 /// How the device is held, for its accelerometer (`Command::SetPose`).
@@ -328,6 +405,10 @@ pub struct Faults {
     /// The ESP32-C3's die temperature (°C) as its on-chip sensor reads it, instead of 25 °C
     /// (e.g. a board that overheats under load).
     pub chip_temp_c: Option<f32>,
+    /// The SD card refuses writes (as a card whose TMP_WRITE_PROTECT is set does).
+    pub sd_write_protected: bool,
+    /// The SD card stops answering: MISO stays high, as with a dead card.
+    pub sd_unresponsive: bool,
 }
 
 /// How the IQS323 misbehaves (`Faults::touch_bar`).
@@ -431,6 +512,12 @@ impl Faults {
         }
         if let Some(t) = self.chip_temp_c {
             v.push(format!("chip at {t} °C"));
+        }
+        if self.sd_write_protected {
+            v.push("SD card write protected".into());
+        }
+        if self.sd_unresponsive {
+            v.push("SD card unresponsive".into());
         }
         if v.is_empty() { "none".into() } else { v.join(", ") }
     }
@@ -631,6 +718,16 @@ pub enum Command {
     },
     /// The physical button is held down (true) or released (false).
     Button(bool),
+    /// Change or read the SD card in the board's slot.
+    SdCard {
+        operation: SdCardOperation,
+        reply: Sender<Result<SdCardReply, String>>,
+    },
+    /// One of the board's `BoardInfo::extra_buttons` is held down (true) or released.
+    ExtraButton {
+        index: usize,
+        down: bool,
+    },
     /// Press the button and release it after exactly this many milliseconds of
     /// virtual time (precise even when running faster or slower than real time).
     Press {
@@ -763,6 +860,12 @@ pub struct Status {
     pub board: BoardInfo,
     pub battery_mv: u32,
     pub button_down: bool,
+    /// `BoardInfo::extra_buttons` held down (bit n = button n).
+    pub extra_buttons_down: u32,
+    /// The status LED's color (boards with `has_led`; black when off).
+    pub led: [u8; 3],
+    /// The SD card slot (boards with `has_sd_slot`).
+    pub sd_card: SdCardStatus,
     /// Touch bar zone currently touched, if any.
     pub touching: Option<TouchZone>,
     /// All touch bar zones currently held (bit 0 left, 1 center, 2 right).
@@ -813,6 +916,9 @@ impl Default for Status {
             board: BoardInfo::default(),
             battery_mv: 4100,
             button_down: false,
+            extra_buttons_down: 0,
+            led: [0; 3],
+            sd_card: SdCardStatus::default(),
             touching: None,
             touch_mask: 0,
             docked: false,

@@ -97,7 +97,7 @@ struct Cli {
     /// Save the e-paper contents as PNG when the run ends.
     #[arg(long)]
     screenshot: Option<PathBuf>,
-    /// Put --screenshot inside the device frame of this color (black or white).
+    /// Put --screenshot inside the device frame of this color (black, white, oak or walnut).
     #[arg(long, value_name = "COLOR", requires = "screenshot")]
     screenshot_frame: Option<sim_api::Bezel>,
     /// Initial display zoom (0 = fit to window).
@@ -169,6 +169,11 @@ struct Cli {
     /// `--ethernet='{"dhcp":false}'` (link but no address) or `'{"link":false}'` (no cable).
     #[arg(long, value_name = "JSON", num_args = 0..=1, require_equals = true, default_missing_value = "{}")]
     ethernet: Option<String>,
+    /// Put a microSD card in the board's slot (TRMNL Frame): a size such as 256M or 2G for a
+    /// new card formatted with one FAT partition; a directory, for a new card with a copy of
+    /// its files; or a raw image file. The card is a copy (POST /sdcard/export saves it).
+    #[arg(long, value_name = "IMAGE|SIZE")]
+    sd_card: Option<String>,
     /// Inject faults from the start: JSON as for POST /faults, e.g. '{"net":{"dns":"servfail"}}'
     /// (repeatable; later ones are merged into earlier ones).
     #[arg(long, value_name = "JSON")]
@@ -177,7 +182,7 @@ struct Cli {
 
 /// Every PlatformIO environment the simulator has a board for, with the board's name.
 fn board_envs() -> Vec<(&'static str, &'static str)> {
-    let mut v = vec![(board::trmnl_x::ENV, "TRMNL X")];
+    let mut v = vec![(board::trmnl_x::ENV, "TRMNL X"), (board::trmnl_frame::ENV, board::trmnl_frame::NAME)];
     v.extend(board::spi_epd::SPECS.iter().flat_map(|s| s.envs.iter().map(|e| (*e, s.name))));
     v.extend(board::parallel_byod::SPECS.iter().flat_map(|s| s.envs.iter().map(|e| (*e, s.name))));
     v
@@ -231,7 +236,11 @@ fn main() -> Result<()> {
         None => {
             let boards = board_envs()
                 .into_iter()
-                .map(|(env, name)| sim_ui::BoardChoice { env: env.into(), name: name.into() })
+                .map(|(env, name)| sim_ui::BoardChoice {
+                    env: env.into(),
+                    name: name.into(),
+                    sd_slot: env == board::trmnl_frame::ENV,
+                })
                 .collect();
             let Some(l) = sim_ui::launch(boards, cli.env.clone())? else { return Ok(()) };
             // What the launcher sets; the rest stays as given on the command line.
@@ -239,6 +248,7 @@ fn main() -> Result<()> {
             cli.flash = cli.flash.take().or(l.flash);
             cli.erase |= l.erase;
             cli.hot_reload |= l.hot_reload;
+            cli.sd_card = cli.sd_card.take().or(l.sd_card.map(|d| d.to_string_lossy().into_owned()));
             (l.env, l.firmware)
         }
         #[cfg(not(feature = "gui"))]
@@ -295,7 +305,8 @@ fn main() -> Result<()> {
 
     let parallel_spec = board::parallel_byod::find(&env);
     let spi_spec = board::spi_epd::find(&env);
-    if parallel_spec.is_none() && spi_spec.is_none() && env != board::trmnl_x::ENV {
+    let frame_board = env == board::trmnl_frame::ENV;
+    if parallel_spec.is_none() && spi_spec.is_none() && env != board::trmnl_x::ENV && !frame_board {
         anyhow::bail!("unknown PlatformIO environment {env:?} (known: {})", envs.join(", "));
     }
     let (board, frame, panel): (Box<dyn board::Board>, sim_api::SharedFrame, mock_trmnl::Panel) = match spi_spec {
@@ -311,6 +322,15 @@ fn main() -> Result<()> {
             let b = board::spi_epd::SpiEpdBoard::new(spec, cli.panel_rev, &cli.sensor);
             let frame = b.panel.frame();
             (Box::new(b), frame, spec.panel.mock_panel())
+        }
+        None if frame_board => {
+            if fw.chip_id != firmware::CHIP_ESP32C5 {
+                anyhow::bail!("the TRMNL Frame is an ESP32-C5 board, but the firmware is for another chip");
+            }
+            let b = board::trmnl_frame::TrmnlFrame::new();
+            let frame = b.panel.frame();
+            let (w, h) = (devices::frame_epd::WIDTH as u32, devices::frame_epd::HEIGHT as u32);
+            (Box::new(b), frame, mock_trmnl::Panel::new(mock_trmnl::Inks::Spectra6, w, h))
         }
         None if parallel_spec.is_some() => {
             let spec = parallel_spec.unwrap();
@@ -367,6 +387,9 @@ fn main() -> Result<()> {
         }
         firmware::CHIP_ESP32C5 => {
             let mut m = soc::esp32c5::Esp32c5::new(&rom, flash, board, apps, elf_search, &cli.trace)?;
+            if frame_board {
+                m.set_psram_size(board::trmnl_frame::PSRAM_BYTES);
+            }
             if let Some(mac) = cli.mac {
                 m.set_mac(mac);
             }
@@ -398,6 +421,13 @@ fn main() -> Result<()> {
     if let Some(json) = &cli.ethernet {
         let a = sim_control::ethernet::parse_str(json).map_err(|e| anyhow::anyhow!("--ethernet: {e}"))?;
         machine.set_ethernet(a).map_err(|e| anyhow::anyhow!("--ethernet: {e}"))?;
+    }
+
+    if let Some(spec) = &cli.sd_card {
+        let op = sd_card_spec(spec);
+        let slot =
+            machine.board().sd_slot().ok_or_else(|| anyhow::anyhow!("--sd-card: this board has no SD card slot"))?;
+        slot.operate(op).map_err(|e| anyhow::anyhow!("--sd-card: {e}"))?;
     }
 
     let fw_id = savepoint::FirmwareId { name: fw.name.clone(), elf_sha256: fw.elf_sha256 };
@@ -491,8 +521,8 @@ fn main() -> Result<()> {
         emu.join().ok().and_then(|o| o.halted)
     };
     if let Some(path) = &cli.screenshot {
-        let touchbar = status_for_shot.lock().board.has_touchbar;
-        save_png(&frame_for_shot.lock(), path, cli.screenshot_frame, touchbar)?;
+        let shape = status_for_shot.lock().board.body_shape();
+        save_png(&frame_for_shot.lock(), path, cli.screenshot_frame, shape)?;
         eprintln!("screenshot saved to {}", path.display());
     }
     if let Some(msg) = halted {
@@ -502,17 +532,39 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// `--sd-card`: a size (digits and K/M/G, binary units) for a new card, else an image path.
+fn sd_card_spec(spec: &str) -> sim_api::SdCardOperation {
+    let path = std::path::Path::new(spec);
+    if path.is_dir() {
+        return sim_api::SdCardOperation::InsertDir { dir: path.into(), bytes: 256 << 20 };
+    }
+    if !path.exists() {
+        let s = spec.trim().trim_end_matches(['B', 'b']).trim_end_matches('i');
+        let (digits, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
+        let shift = match unit.to_ascii_uppercase().as_str() {
+            "K" => Some(10),
+            "" | "M" => Some(20),
+            "G" => Some(30),
+            _ => None,
+        };
+        if let (Ok(n), Some(shift)) = (digits.parse::<u64>(), shift) {
+            return sim_api::SdCardOperation::InsertBlank { bytes: n << shift };
+        }
+    }
+    sim_api::SdCardOperation::InsertImage(spec.into())
+}
+
 /// Write the panel as seen by a viewer (gray: 0 = black ink, 255 = paper; or RGB).
 /// The panel as a viewer sees it, or inside the device frame when a bezel color is given.
 fn save_png(
     frame: &sim_api::Frame,
     path: &std::path::Path,
     bezel: Option<sim_api::Bezel>,
-    touchbar: bool,
+    shape: sim_api::BodyShape,
 ) -> Result<()> {
     let (w, h, ch, px) = match bezel {
         Some(bezel) => {
-            let (w, h, px) = frame.framed(touchbar, bezel);
+            let (w, h, px) = frame.framed(shape, bezel);
             (w, h, 4, px)
         }
         None => frame.viewer(None),
@@ -532,12 +584,32 @@ mod screenshot_tests {
         let cli = Cli::parse_from(
             ["trmnl-sim", "--screenshot", path.to_str().unwrap()].into_iter().chain(args.iter().copied()),
         );
-        save_png(&sim_api::Frame::new(800, 480), cli.screenshot.as_ref().unwrap(), cli.screenshot_frame, false)
-            .unwrap();
+        save_png(
+            &sim_api::Frame::new(800, 480),
+            cli.screenshot.as_ref().unwrap(),
+            cli.screenshot_frame,
+            sim_api::BodyShape::Chin,
+        )
+        .unwrap();
         let png = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         let be = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
         (be(16), be(20), png[25])
+    }
+
+    #[test]
+    fn sd_card_specs_are_sizes_or_images() {
+        use sim_api::SdCardOperation as Op;
+        let blank = |s| match sd_card_spec(s) {
+            Op::InsertBlank { bytes } => Some(bytes),
+            _ => None,
+        };
+        assert_eq!(blank("256M"), Some(256 << 20));
+        assert_eq!(blank("2G"), Some(2 << 30));
+        assert_eq!(blank("2GiB"), Some(2 << 30));
+        assert_eq!(blank("64"), Some(64 << 20), "MiB by default");
+        assert!(matches!(sd_card_spec("cards/frame.img"), Op::InsertImage(p) if p.ends_with("frame.img")));
+        assert!(matches!(sd_card_spec("src"), Op::InsertDir { dir, .. } if dir.ends_with("src")));
     }
 
     #[test]

@@ -15,9 +15,12 @@ use serde_json::{Value, json};
 use crate::releases::{self, Model, Progress, ReleaseFiles, Version};
 
 /// A board the simulator can run: its PlatformIO environment and a name to show.
+#[derive(Default)]
 pub struct BoardChoice {
     pub env: String,
     pub name: String,
+    /// It has a microSD slot (the launcher offers a card made from a folder).
+    pub sd_slot: bool,
 }
 
 /// What the launcher returns: the board and firmware, and the options it sets (unset ones keep
@@ -34,6 +37,8 @@ pub struct Launch {
     pub erase: bool,
     /// `--hot-reload`
     pub hot_reload: bool,
+    /// `--sd-card <DIR>`: a new card with a copy of this folder's files.
+    pub sd_card: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -93,12 +98,14 @@ struct Launcher {
     // Both.
     mac: String,
     erase: bool,
+    /// The folder to copy onto a new SD card, for a board with a slot.
+    sd_dir: Option<PathBuf>,
     result: Arc<Mutex<Option<Launch>>>,
 }
 
 /// Width of the labels in front of each row.
 const LABEL_W: f32 = 96.0;
-const WINDOW_SIZE: [f32; 2] = [640.0, 320.0];
+const WINDOW_SIZE: [f32; 2] = [640.0, 346.0];
 
 impl Launcher {
     /// Use this firmware image, and the board its file name names (`FW1.8.17-trmnl.bin`), if any.
@@ -125,6 +132,11 @@ impl Launcher {
         if self.tab == Tab::Release {
             v.extend(self.download_error.clone());
         }
+        if let Some(d) = self.sd_card()
+            && !d.is_dir()
+        {
+            v.push(format!("{} not found", d.display()));
+        }
         if !self.mac.trim().is_empty() && parse_mac(&self.mac).is_none() {
             v.push("MAC address: expected 6 hex bytes like 7C:DF:A1:12:34:56".into());
         }
@@ -141,7 +153,22 @@ impl Launcher {
                 (env.to_string(), files.bin, Some(release_flash(env)?), false)
             }
         };
-        Some(Launch { env, firmware, flash, mac: parse_mac(&self.mac), erase: self.erase, hot_reload })
+        let sd_card = self.sd_card().cloned();
+        Some(Launch { env, firmware, flash, mac: parse_mac(&self.mac), erase: self.erase, hot_reload, sd_card })
+    }
+
+    /// The board the current tab would start, if one is chosen.
+    fn chosen_board(&self) -> Option<&BoardChoice> {
+        let env = match self.tab {
+            Tab::Custom => return self.boards.get(self.board?),
+            Tab::Release => self.selected_release()?.0,
+        };
+        self.boards.iter().find(|b| b.env == env)
+    }
+
+    /// The SD card folder, if the chosen board has a slot to put the card in.
+    fn sd_card(&self) -> Option<&PathBuf> {
+        self.sd_dir.as_ref().filter(|_| self.chosen_board().is_some_and(|b| b.sd_slot))
     }
 
     /// The chosen release, if it can run.
@@ -286,10 +313,40 @@ impl Launcher {
             "release_model": self.release_model,
             "release_version": self.release_version,
             "mac": parse_mac(&self.mac).as_ref().map(format_mac),
+            "sd_dir": self.sd_dir.as_ref().map(|p| p.to_string_lossy()),
         });
         // Remembering is a convenience: a read-only config directory isn't worth an error.
         let _ = path.parent().map(std::fs::create_dir_all);
         let _ = std::fs::write(path, serde_json::to_vec_pretty(&v).unwrap_or_default());
+    }
+
+    /// A folder to copy onto a new microSD card (`--sd-card <DIR>`), for a board with a slot.
+    fn sd_card_row(&mut self, ui: &mut Ui) {
+        let slot = self.chosen_board().is_some_and(|b| b.sd_slot);
+        row(ui, "SD card", |ui| {
+            ui.add_enabled_ui(slot, |ui| {
+                let start = self.sd_dir.as_deref();
+                if ui
+                    .button("Choose folder…")
+                    .on_hover_text("Start with a new card holding a copy of this folder's files (--sd-card DIR)")
+                    .on_disabled_hover_text("Only boards with a microSD slot (TRMNL Frame) take a card")
+                    .clicked()
+                {
+                    let dialog = rfd::FileDialog::new().set_title("Copy this folder to a new SD card");
+                    let dialog = match start {
+                        Some(d) => dialog.set_directory(d),
+                        None => dialog,
+                    };
+                    if let Some(d) = dialog.pick_folder() {
+                        self.sd_dir = Some(d);
+                    }
+                }
+                if self.sd_dir.is_some() && ui.small_button("✖").on_hover_text("No card").clicked() {
+                    self.sd_dir = None;
+                }
+                path_label(ui, self.sd_dir.as_deref(), "none");
+            });
+        });
     }
 
     fn custom_tab(&mut self, ui: &mut Ui) {
@@ -461,6 +518,7 @@ impl eframe::App for Launcher {
                         "Start factory-fresh: forget WiFi, API key and settings (--erase; not remembered)",
                     );
                 });
+                self.sd_card_row(ui);
             });
 
             let problems = self.problems();
@@ -607,6 +665,7 @@ fn apply_last(app: &mut Launcher, v: &Value) {
     app.firmware = v["firmware"].as_str().map(PathBuf::from);
     app.mac = v["mac"].as_str().unwrap_or_default().to_string();
     app.hot_reload = v["hot_reload"].as_bool().unwrap_or(false);
+    app.sd_dir = v["sd_dir"].as_str().map(PathBuf::from);
     app.release_model = v["release_model"].as_str().map(Into::into);
     app.release_version = v["release_version"].as_str().map(Into::into);
     // Release unless the last start was from Custom.
@@ -643,7 +702,8 @@ mod tests {
 
     #[test]
     fn board_from_the_file_name() {
-        let boards = ["trmnl", "TRMNL_X"].map(|e| BoardChoice { env: e.into(), name: e.into() }).into();
+        let boards =
+            ["trmnl", "TRMNL_X"].map(|e| BoardChoice { env: e.into(), name: e.into(), ..Default::default() }).into();
         let mut app = Launcher { boards, board: Some(0), ..Default::default() };
         app.set_firmware("/fw/FW1.8.17-TRMNL_X.bin".into());
         assert_eq!(app.board, Some(1));
@@ -669,7 +729,7 @@ mod tests {
     /// A long firmware path is cut short at its start; Choose… and Start stay in the window.
     #[test]
     fn long_path_fits() {
-        let boards = vec![BoardChoice { env: "trmnl".into(), name: "TRMNL OG".into() }];
+        let boards = vec![BoardChoice { env: "trmnl".into(), name: "TRMNL OG".into(), ..Default::default() }];
         let dir = std::env::temp_dir().join("very-long-directory-name".repeat(8)).join("TRMNL_X");
         std::fs::create_dir_all(&dir).unwrap();
         let long = dir.join("merged_firmware.bin");
@@ -692,6 +752,49 @@ mod tests {
         }
     }
 
+    /// The SD card folder goes to boards with a slot only; Start stays in the window.
+    #[test]
+    fn sd_card_folder_for_boards_with_a_slot() {
+        let dir = std::env::temp_dir().join(format!("launcher-sd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fw = dir.join("FW-trmnl_frame.bin");
+        std::fs::write(&fw, b"").unwrap();
+        std::fs::write(fw.with_extension("elf"), b"").unwrap();
+        let boards = vec![
+            BoardChoice { env: "trmnl".into(), name: "TRMNL OG".into(), ..Default::default() },
+            BoardChoice { env: "trmnl_frame".into(), name: "TRMNL Frame".into(), sd_slot: true },
+        ];
+        let mut app = Launcher {
+            boards,
+            tab: Tab::Custom,
+            board: Some(0),
+            firmware: Some(fw),
+            sd_dir: Some(dir.join("card")),
+            ..Default::default()
+        };
+        assert_eq!(app.launch().unwrap().sd_card, None, "the OG has no slot");
+        assert!(app.problems().is_empty(), "nor a missing folder to worry about");
+        app.board = Some(1);
+        assert!(app.problems().iter().any(|p| p.ends_with("card not found")));
+        std::fs::create_dir_all(dir.join("card")).unwrap();
+        assert!(app.problems().is_empty());
+        assert_eq!(app.launch().unwrap().sd_card, Some(dir.join("card")));
+
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(WINDOW_SIZE)
+            .with_pixels_per_point(2.0)
+            .build_eframe(move |_| app);
+        h.run();
+        let window = h.ctx.content_rect();
+        for node in [h.get_by_label("Choose folder…"), h.get_by_label("Start")] {
+            assert!(window.contains_rect(node.rect()), "{:?} is outside {window:?}", node.rect());
+        }
+        if let Ok(out) = std::env::var("SIM_UI_RENDER_DIR") {
+            h.render().expect("render").save(format!("{out}/launcher_sd.png")).expect("save");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Release is the default, also for preferences saved before there were tabs.
     #[test]
     fn opens_on_release_unless_custom_was_last() {
@@ -707,7 +810,9 @@ mod tests {
     }
 
     fn boards(envs: &[&str]) -> Vec<BoardChoice> {
-        envs.iter().map(|e| BoardChoice { env: (*e).into(), name: format!("{e} board") }).collect()
+        envs.iter()
+            .map(|e| BoardChoice { env: (*e).into(), name: format!("{e} board"), ..Default::default() })
+            .collect()
     }
 
     fn version(name: &str, elf: bool) -> Version {
