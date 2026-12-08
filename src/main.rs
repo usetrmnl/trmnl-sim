@@ -236,7 +236,11 @@ fn main() -> Result<()> {
         None => {
             let boards = board_envs()
                 .into_iter()
-                .map(|(env, name)| sim_ui::BoardChoice { env: env.into(), name: name.into() })
+                .map(|(env, name)| sim_ui::BoardChoice {
+                    env: env.into(),
+                    name: name.into(),
+                    sd_slot: env == board::trmnl_frame::ENV,
+                })
                 .collect();
             let Some(l) = sim_ui::launch(boards, cli.env.clone())? else { return Ok(()) };
             // What the launcher sets; the rest stays as given on the command line.
@@ -244,6 +248,7 @@ fn main() -> Result<()> {
             cli.flash = cli.flash.take().or(l.flash);
             cli.erase |= l.erase;
             cli.hot_reload |= l.hot_reload;
+            cli.sd_card = cli.sd_card.take().or(l.sd_card.map(|d| d.to_string_lossy().into_owned()));
             (l.env, l.firmware)
         }
         #[cfg(not(feature = "gui"))]

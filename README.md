@@ -20,7 +20,8 @@ firmware was built with: the `-<env>` in the image's file name (`FW1.8.17-trmnl.
 - **Custom firmware**: a local image (setting the board from its name where it can), the board,
   and hot reload.
 
-Both also take the MAC and whether to erase the flash. The window offers the last choice again,
+Both also take the MAC, whether to erase the flash and, for a board with a microSD slot (the
+Frame), a folder to copy onto a new [SD card](#sd-cards). The window offers the last choice again,
 apart from erasing (kept in `trmnl-sim/preferences.json` in your config directory).
 The firmware's post-build steps write the image and its ELF; envs without a merge step in
 the firmware's `platformio.ini` (e.g. `trmnl_test`, `local`, `WAVESHARE_397`) have none.
@@ -222,7 +223,7 @@ is put in:
 - `--sd-card 256M` (or `POST /sdcard {"inserted": true, "size_mb": 256}`, or the window's SD
   tab): a new card formatted as the SD Association's formatter would, one FAT partition (FAT16
   below 512 MiB, else FAT32) at 4 MiB;
-- `--sd-card <folder>` (`"dir"`, the SD tab's *Insert folder…*): a new card with a copy of a
+- `--sd-card <folder>` (`"dir"`, the SD tab's *Insert folder…*, the launcher's *SD card*): a new card with a copy of a
   host folder's files and subfolders, sized to fit them (dotfiles are skipped);
 - `--sd-card card.img` (`"image"`, *Insert image…*): a copy of a raw card image, from *Save
   image…* or `POST /sdcard/export {"path": "card.img"}`, or `dd` of a real card. The file is
