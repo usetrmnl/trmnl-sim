@@ -376,6 +376,13 @@ pub fn run(mut m: Box<dyn Machine>, ports: SimPorts, mut opts: RunnerOptions) ->
                     m.board().set_button(down);
                     ports.status.lock().button_down = down;
                 }
+                Command::ExtraButton { index, down } => {
+                    m.board().set_extra_button(index, down);
+                    let mut st = ports.status.lock();
+                    if index < 32 {
+                        st.extra_buttons_down = st.extra_buttons_down & !(1 << index) | (down as u32) << index;
+                    }
+                }
                 Command::Press { ms } => {
                     button = true;
                     release_at = Some(m.now_ns() + ms * 1_000_000);
@@ -624,6 +631,10 @@ pub fn run(mut m: Box<dyn Machine>, ports: SimPorts, mut opts: RunnerOptions) ->
                         }
                         button = false;
                         m.board().set_button(false);
+                        let extra = ports.status.lock().board.extra_buttons.len();
+                        for i in 0..extra {
+                            m.board().set_extra_button(i, false);
+                        }
                         let now = m.now_ns();
                         let charging = m.board().charging();
                         let refreshes = m.board().display_status(now).1;
@@ -641,6 +652,7 @@ pub fn run(mut m: Box<dyn Machine>, ports: SimPorts, mut opts: RunnerOptions) ->
                         st.charging = charging;
                         st.wifi_available = sp.wifi_available;
                         st.button_down = false;
+                        st.extra_buttons_down = 0;
                         st.touching = None;
                         st.touch_mask = 0;
                         st.presses_done = presses_done;
@@ -894,6 +906,7 @@ pub fn run(mut m: Box<dyn Machine>, ports: SimPorts, mut opts: RunnerOptions) ->
             let now = m.now_ns();
             let (busy, refreshes) = m.board().display_status(now);
             let charging = m.board().charging();
+            let led = m.board().led();
             let net = m.net_status();
             let bluetooth = m.bluetooth().snapshot();
             let (programs, erases) = m.flash_stats();
@@ -918,6 +931,7 @@ pub fn run(mut m: Box<dyn Machine>, ports: SimPorts, mut opts: RunnerOptions) ->
             st.speed_ratio = ratio;
             st.display_busy = busy;
             st.charging = charging;
+            st.led = led;
             st.display_refreshes = refreshes;
             st.boot_count = m.boot_count();
             st.flash_programs = programs;

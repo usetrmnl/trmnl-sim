@@ -135,6 +135,27 @@ pub struct BoardInfo {
     pub has_fuel_gauge: bool,
     /// An accelerometer (TRMNL X: BMA530 at 0x18) that reads the device's [`Pose`].
     pub has_accelerometer: bool,
+    /// The same bezel on all four sides (TRMNL Frame) instead of a chin below the screen.
+    pub even_bezel: bool,
+    /// The body's color as the device ships (front-ends may offer the others).
+    pub default_bezel: Bezel,
+    /// Buttons besides the main one (`has_button`), by name: `Command::ExtraButton` index
+    /// 0, 1, ... (TRMNL Frame: BTN3 on GPIO4 and BTN4 on GPIO1, which only wake the device).
+    pub extra_buttons: Vec<String>,
+    /// A status LED, whose color is `Status::led`.
+    pub has_led: bool,
+}
+
+impl BoardInfo {
+    pub fn body_shape(&self) -> BodyShape {
+        if self.has_touchbar {
+            BodyShape::TouchBar
+        } else if self.even_bezel {
+            BodyShape::Even
+        } else {
+            BodyShape::Chin
+        }
+    }
 }
 
 /// How the device is held, for its accelerometer (`Command::SetPose`).
@@ -631,6 +652,11 @@ pub enum Command {
     },
     /// The physical button is held down (true) or released (false).
     Button(bool),
+    /// One of the board's `BoardInfo::extra_buttons` is held down (true) or released.
+    ExtraButton {
+        index: usize,
+        down: bool,
+    },
     /// Press the button and release it after exactly this many milliseconds of
     /// virtual time (precise even when running faster or slower than real time).
     Press {
@@ -763,6 +789,10 @@ pub struct Status {
     pub board: BoardInfo,
     pub battery_mv: u32,
     pub button_down: bool,
+    /// `BoardInfo::extra_buttons` held down (bit n = button n).
+    pub extra_buttons_down: u32,
+    /// The status LED's color (boards with `has_led`; black when off).
+    pub led: [u8; 3],
     /// Touch bar zone currently touched, if any.
     pub touching: Option<TouchZone>,
     /// All touch bar zones currently held (bit 0 left, 1 center, 2 right).
@@ -813,6 +843,8 @@ impl Default for Status {
             board: BoardInfo::default(),
             battery_mv: 4100,
             button_down: false,
+            extra_buttons_down: 0,
+            led: [0; 3],
             touching: None,
             touch_mask: 0,
             docked: false,

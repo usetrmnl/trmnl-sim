@@ -6,7 +6,7 @@ use egui::{
     Color32, CornerRadius, Pos2, Rect, Stroke, StrokeKind, TextureFilter, TextureHandle, TextureId, TextureOptions,
     Vec2,
 };
-use sim_api::{Bezel, INK, PAPER, SharedFrame};
+use sim_api::{Bezel, BodyShape, INK, PAPER, SharedFrame};
 
 pub struct Screen {
     frame: SharedFrame,
@@ -15,7 +15,12 @@ pub struct Screen {
     nearest: bool,
     size: [usize; 2],
     lut: [Color32; 256],
+    /// The wood bezel's grain, drawn for this bezel and body size (panel pixels).
+    grain: Option<(Bezel, [u32; 2], TextureHandle)>,
 }
+
+/// Widest grain texture: the GPU scales it to the zoom, the grain is soft anyway.
+const GRAIN_MAX_W: f32 = 2048.0;
 
 impl Screen {
     pub fn new(frame: SharedFrame) -> Self {
@@ -28,7 +33,7 @@ impl Screen {
             let f = frame.lock();
             [f.width, f.height]
         };
-        Self { frame, tex: None, generation: None, nearest: true, size, lut }
+        Self { frame, tex: None, generation: None, nearest: true, size, lut, grain: None }
     }
 
     /// Panel size in pixels (falls back to 800x480 while the frame is empty).
@@ -87,6 +92,29 @@ impl Screen {
         true
     }
 
+    /// Make the wood grain texture for `bezel` on a body of `geom`'s proportions (nothing to
+    /// do for the flat colors, or when it's already made).
+    pub fn prepare_bezel(&mut self, ctx: &egui::Context, geom: &Geometry, bezel: Bezel) {
+        if matches!(bezel, Bezel::Black | Bezel::White) {
+            self.grain = None;
+            return;
+        }
+        let body = geom.body(self.size());
+        let key = [body.x.round() as u32, body.y.round() as u32];
+        if self.grain.as_ref().is_some_and(|(b, k, _)| *b == bezel && *k == key) {
+            return;
+        }
+        let s = (GRAIN_MAX_W / body.x).min(1.0);
+        let (w, h) = ((body.x * s).round().max(1.0) as usize, (body.y * s).round().max(1.0) as usize);
+        let mut rgba = vec![0u8; w * h * 4];
+        let border = geom.border * s;
+        let radius = geom.corner_radius(s);
+        sim_api::paint_body(&mut rgba, w, [0.0, 0.0, w as f32, h as f32], radius, border, bezel);
+        let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+        let tex = ctx.load_texture("bezel_grain", img, Self::options(false));
+        self.grain = Some((bezel, key, tex));
+    }
+
     /// Paint the device. `body` is the device body (bezel incl. chin), in
     /// `painter`'s unturned frame.
     pub fn paint(&self, painter: &Turned, body: Rect, zoom: f32, geom: &Geometry, look: &Look) {
@@ -94,7 +122,7 @@ impl Screen {
         let snap = |p: Pos2| Pos2::new((p.x * ppp).round() / ppp, (p.y * ppp).round() / ppp);
         let border = geom.border * zoom;
         let radius = geom.corner_radius(zoom);
-        let white = look.white_bezel;
+        let white = look.bezel == Bezel::White;
 
         // Soft drop shadow.
         let shadow = Shadow {
@@ -105,8 +133,11 @@ impl Screen {
         };
         painter.shadow(shadow, body, radius);
 
-        let (fill, edge, lip) = colors(bezel(white).body_colors());
-        painter.rect_filled(body, radius, fill);
+        let (fill, edge, lip) = colors(look.bezel.body_colors());
+        match self.grain.as_ref().filter(|(b, ..)| *b == look.bezel) {
+            Some((_, _, grain)) => painter.image(grain.id(), body),
+            None => painter.rect_filled(body, radius, fill),
+        }
         painter.rect_stroke(body, radius, Stroke::new(1.0, edge), StrokeKind::Inside);
 
         let screen = geom.screen_rect(body, zoom, self.size());
@@ -123,7 +154,7 @@ impl Screen {
 
         if geom.touchbar {
             let zones = geom.zone_rects(body, zoom, self.size());
-            paint_touchbar(painter, &zones, &look.zones, white, look.accent);
+            paint_touchbar(painter, &zones, &look.zones, look.bezel, look.accent);
         }
     }
 }
@@ -140,7 +171,7 @@ pub enum ZoneVis {
 }
 
 pub struct Look {
-    pub white_bezel: bool,
+    pub bezel: Bezel,
     pub zones: [ZoneVis; 3],
     pub accent: Color32,
 }
@@ -151,17 +182,18 @@ pub struct Geometry {
     pub border: f32,
     /// Extra bezel below the screen (on the TRMNL X it holds the touch bar).
     pub chin: f32,
+    pub shape: BodyShape,
     pub touchbar: bool,
 }
 
 impl Geometry {
-    pub fn new(scr: Vec2, touchbar: bool) -> Self {
-        let (border, chin) = sim_api::border_and_chin(scr.x, scr.y, touchbar);
-        Geometry { border, chin, touchbar }
+    pub fn new(scr: Vec2, shape: BodyShape) -> Self {
+        let (border, chin) = sim_api::border_and_chin(scr.x, scr.y, shape);
+        Geometry { border, chin, shape, touchbar: shape == BodyShape::TouchBar }
     }
 
     pub fn corner_radius(&self, zoom: f32) -> f32 {
-        sim_api::corner_radius(self.border * zoom, self.touchbar)
+        sim_api::corner_radius(self.border * zoom, self.shape)
     }
 
     /// Body (bezel + chin) size at zoom 1.
@@ -194,19 +226,15 @@ impl Geometry {
     }
 }
 
-fn bezel(white: bool) -> Bezel {
-    if white { Bezel::White } else { Bezel::Black }
-}
-
 fn colors(rgb: [[u8; 3]; 3]) -> (Color32, Color32, Color32) {
     let c = |[r, g, b]: [u8; 3]| Color32::from_rgb(r, g, b);
     (c(rgb[0]), c(rgb[1]), c(rgb[2]))
 }
 
-fn paint_touchbar(painter: &Turned, zones: &[Rect; 3], vis: &[ZoneVis; 3], white: bool, accent: Color32) {
+fn paint_touchbar(painter: &Turned, zones: &[Rect; 3], vis: &[ZoneVis; 3], bezel: Bezel, accent: Color32) {
     let strip = zones[0].union(zones[2]);
     let r = strip.height() / 2.0;
-    let (base, edge, mark) = colors(bezel(white).touchbar_colors());
+    let (base, edge, mark) = colors(bezel.touchbar_colors());
     painter.rect_filled(strip, r, base);
     for (i, (z, v)) in zones.iter().zip(vis).enumerate() {
         let cr = match i {

@@ -141,8 +141,11 @@ const PREF_KEY: [Param; 3] = [
 
 pub static ENDPOINTS: &[Endpoint] = &[
     ep(Method::Get, "/status", "status", "Simulator status: run state, virtual time, board capabilities, battery, WiFi/IP, portal URL, display busy and refresh count, boot count, firmware, faults, console line total."),
-    ep(Method::Post, "/button", "button", "Hold (down: true) or release (down: false) the device button.")
-        .params(&[body("down", Ty::Boolean, "true holds, false releases").required()]),
+    ep(Method::Post, "/button", "button", "Hold (down: true) or release (down: false) the device button, or one of the board's other buttons (status board.extra_buttons).")
+        .params(&[
+            body("down", Ty::Boolean, "true holds, false releases").required(),
+            body("button", Ty::String, "an extra button's name from board.extra_buttons (TRMNL Frame: BTN3, BTN4); default the main button"),
+        ]),
     ep(Method::Post, "/press", "press", "Press the button for ms of virtual time and return once released; count > 1 repeats it (a double click is count 2).")
         .params(&[
             body("ms", Ty::Integer, "hold time in virtual ms (default 100)"),
@@ -207,7 +210,7 @@ pub static ENDPOINTS: &[Endpoint] = &[
     ep(Method::Get, "/screenshot", "screenshot", "The screen as a PNG: grayscale with 0 = ink, 255 = paper; RGB on color panels.")
         .params(&[
             CROP[0], CROP[1], CROP[2], CROP[3],
-            query("frame", Ty::String, "black or white: the whole screen inside the device frame of that color, as RGBA (not with a crop)"),
+            query("frame", Ty::String, "black, white, oak or walnut: the whole screen inside the device frame of that color, as RGBA (not with a crop)"),
         ])
         .png(),
     ep(Method::Post, "/screenshot/compare", "screenshot_compare", "Compare the screen (or a crop of it) with a reference PNG of the same size.")

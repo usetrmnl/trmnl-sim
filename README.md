@@ -202,8 +202,11 @@ rails are up. With the panel's own waveform it is the color refresh of the other
 panels (about 19 s); after the firmware loads one (its 4 s fast mode for the loading and
 message screens), the refresh takes as long as that waveform's timeline and every pixel ends as
 its last drive phase leaves it, so the fast mode shows black and white only. GPIO0 is the
-button; GPIO1 and GPIO4, which also wake the device, are never pressed. The LED's color is in
-the `--profile` diagnostics.
+button; BTN3 (GPIO4) and BTN4 (GPIO1) only wake the device: the window has them next to the
+main button, and `POST /button {"down": true, "button": "BTN4"}` holds one. The LED's color
+(cathodes on the expander pulled low) is `led` in `/status` and glows next to the buttons in
+the window. The window draws the Frame as a picture frame, the same bezel on all four sides, in
+oak by default (walnut, black and white in the Display section).
 
 ### USB Ethernet
 
@@ -272,7 +275,7 @@ the current one.
 | `--elf-dir DIR` | Also look here for the ELF of a build an OTA update installs (repeatable; see [HLE and OTA](#architecture)) |
 | `--seconds S` | Stop after S seconds of virtual time |
 | `--screenshot PNG` | Save the display when the run ends |
-| `--screenshot-frame COLOR` | Put `--screenshot` inside the device frame: `black` or `white` |
+| `--screenshot-frame COLOR` | Put `--screenshot` inside the device frame: `black`, `white`, `oak` or `walnut` |
 | `--panel-rev HEX` | What the panel's REV command returns (the `Panel-Rev` header) |
 | `--rom PATH` | ROM ELF for the build's chip (or `$TRMNL_SIM_ROM`) |
 | `--trace f1,f2` | Log every call to these firmware functions |
@@ -473,7 +476,7 @@ build; restoring onto another build, or saving mid-refresh, is refused.
 | | |
 |---|---|
 | `GET /status` | state, virtual time, display busy and refresh count, WiFi/IP, USB Ethernet adapter, portal URL, boot count, … |
-| `POST /button {"down": bool}` | hold or release the button |
+| `POST /button {"down": bool}` | hold or release the button; `"button": "BTN3"` one of the board's others (`board.extra_buttons` in `/status`) |
 | `POST /press {"ms": N}` | press for N virtual ms; returns after release (`"count": 2, "gap_ms": 150`: a double click) |
 | `POST /touch {"zone": "left"\|"center"\|"right", "ms": N}` | TRMNL X touch bar tap (`"down": true/false`: hold / lift a finger) |
 | `POST /gesture {"gesture": "swipe_next"\|"swipe_back"\|"flick_next"\|"flick_back"}` | TRMNL X slide (slide mode only) |
@@ -487,7 +490,7 @@ build; restoring onto another build, or saving mid-refresh, is refused.
 | `POST /debug` | dump CPU state, backtrace, FreeRTOS task and board diagnostics to the console |
 | `GET /console?since=N` | serial lines with absolute indices |
 | `POST /wait {...}` | block on conditions (console, state, refreshes, WiFi, portal, `sim_time_s`: virtual time has got there), `timeout_s`, `settle_ms`; 408 on timeout, 409 if the CPU halted |
-| `GET /screenshot[?x=&y=&w=&h=]` | grayscale PNG (0 = ink); RGB on color panels. `?frame=black` or `?frame=white` gives the whole screen inside the device frame, as RGBA |
+| `GET /screenshot[?x=&y=&w=&h=]` | grayscale PNG (0 = ink); RGB on color panels. `?frame=black`, `white`, `oak` or `walnut` gives the whole screen inside the device frame, as RGBA |
 | `POST /screenshot/compare?tolerance=&max_ratio=[&x=&y=&w=&h=]` | PNG body in; `{"match", "diff_pixels", "diff_ratio"}` |
 | `GET /mock` | built-in mock server state |
 | `POST /mock/start {"port": N}`, `/mock/stop` | start (returns `device_url`) or stop it |
@@ -720,7 +723,8 @@ found this way.
 - TRMNL X: the accelerometer gives raw samples only (no orientation engine or INT1); the
   modem does station mode and HTTP GET only.
 - TRMNL Frame: the E2803's register values and read answers are what the firmware needs (its
-  status, temperature, power and VCOM reads), not a datasheet's; the LED's PWM brightness and
+  status, temperature, power and VCOM reads), not a datasheet's; the LED's PWM brightness (it
+  shows full on) and
   the expanders' interrupt lines are not modelled; the power rails' order and timing are not
   checked (only the PMIC's PG).
 - Timing counts instructions (1 per cycle), not cycles; flash operations are instant.

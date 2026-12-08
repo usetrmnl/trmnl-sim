@@ -30,6 +30,8 @@ pub const PSRAM_BYTES: usize = 4 << 20;
 const GPIO_BTN5: u8 = 0;
 const GPIO_BTN4: u8 = 1;
 const GPIO_BTN3: u8 = 4;
+/// `BoardInfo::extra_buttons`, in order, and their pins.
+const EXTRA_BUTTONS: [(&str, u8); 2] = [("BTN3", GPIO_BTN3), ("BTN4", GPIO_BTN4)];
 const GPIO_GAUGE_INT: u8 = 5;
 /// Supply of the two expanders (EXP_EN): off, they lose their registers and NACK.
 const GPIO_EXP_EN: u8 = 24;
@@ -58,6 +60,8 @@ pub struct TrmnlFrame {
     out: u64,
     oe: u64,
     button_down: bool,
+    /// `EXTRA_BUTTONS` held down (bit n = button n).
+    extra_down: u8,
     usb: bool,
     battery_mv: u32,
     /// The expanders are powered (GPIO24 driven high).
@@ -80,6 +84,7 @@ impl TrmnlFrame {
             out: 0,
             oe: 0,
             button_down: false,
+            extra_down: 0,
             usb: false,
             battery_mv: 4000,
             exp_powered: false,
@@ -191,9 +196,14 @@ impl Board for TrmnlFrame {
             | 1 << GPIO_GAUGE_INT
             | 1 << GPIO_PMIC_PG
             | 1 << GPIO_EPD_BUSY;
-        let mut lv = 1u64 << GPIO_BTN4 | 1 << GPIO_BTN3 | 1 << GPIO_GAUGE_INT;
+        let mut lv = 1u64 << GPIO_GAUGE_INT;
         if !self.button_down {
             lv |= 1 << GPIO_BTN5;
+        }
+        for (i, &(_, pin)) in EXTRA_BUTTONS.iter().enumerate() {
+            if self.extra_down >> i & 1 == 0 {
+                lv |= 1 << pin;
+            }
         }
         if self.i2c.device::<Ist9201>().is_some_and(|p| p.power_good(now)) {
             lv |= 1 << GPIO_PMIC_PG;
@@ -272,12 +282,28 @@ impl Board for TrmnlFrame {
             has_dock: true,
             has_refresh_flashing: true,
             has_fuel_gauge: true,
+            even_bezel: true,
+            default_bezel: sim_api::Bezel::Oak,
+            extra_buttons: EXTRA_BUTTONS.iter().map(|(name, _)| name.to_string()).collect(),
+            has_led: true,
             ..Default::default()
         }
     }
 
     fn set_button(&mut self, down: bool) {
         self.button_down = down;
+    }
+
+    fn set_extra_button(&mut self, index: usize, down: bool) {
+        if index < EXTRA_BUTTONS.len() {
+            self.extra_down = self.extra_down & !(1 << index) | (down as u8) << index;
+        }
+    }
+
+    /// Full on for each cathode the expander pulls low: the anode's PWM brightness (GPIO23,
+    /// LEDC) isn't modelled.
+    fn led(&self) -> [u8; 3] {
+        std::array::from_fn(|i| if self.led >> i & 1 != 0 { 255 } else { 0 })
     }
 
     fn set_docked(&mut self, docked: bool) {
@@ -417,5 +443,31 @@ mod tests {
         }
         b.set_button(true);
         assert!(!pin(&mut b, 0, GPIO_BTN5));
+        b.set_extra_button(1, true);
+        assert!(!pin(&mut b, 0, GPIO_BTN4), "BTN4 held");
+        assert!(pin(&mut b, 0, GPIO_BTN3));
+        b.set_extra_button(1, false);
+        assert!(pin(&mut b, 0, GPIO_BTN4), "released");
+    }
+
+    #[test]
+    fn the_led_shows_the_cathodes_pulled_low() {
+        let mut b = TrmnlFrame::new();
+        b.gpio_out(0, 1 << GPIO_EXP_EN, 1 << GPIO_EXP_EN);
+        assert_eq!(b.led(), [0; 3]);
+        // FrameLEDSet(LED_BLUE): the blue cathode an output driven low, the others high
+        let (r, g, bl) = (EXP2_LED[0].0, EXP2_LED[1].0, EXP2_LED[2].0);
+        let level: u16 = 1 << r | 1 << g;
+        let config = !(1u16 << r | 1 << g | 1 << bl);
+        for (reg, v) in [(0x02, level), (0x06, config)] {
+            assert!(b.i2c_start(0, 0, EXP2, false));
+            for byte in [reg, v as u8, (v >> 8) as u8] {
+                b.i2c_write(0, 0, byte);
+            }
+            b.i2c_stop(0, 0);
+        }
+        assert_eq!(b.led(), [0, 0, 255]);
+        b.gpio_out(1, 0, 1 << GPIO_EXP_EN);
+        assert_eq!(b.led(), [0; 3], "off with the expanders unpowered");
     }
 }

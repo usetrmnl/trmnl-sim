@@ -97,7 +97,7 @@ struct Cli {
     /// Save the e-paper contents as PNG when the run ends.
     #[arg(long)]
     screenshot: Option<PathBuf>,
-    /// Put --screenshot inside the device frame of this color (black or white).
+    /// Put --screenshot inside the device frame of this color (black, white, oak or walnut).
     #[arg(long, value_name = "COLOR", requires = "screenshot")]
     screenshot_frame: Option<sim_api::Bezel>,
     /// Initial display zoom (0 = fit to window).
@@ -504,8 +504,8 @@ fn main() -> Result<()> {
         emu.join().ok().and_then(|o| o.halted)
     };
     if let Some(path) = &cli.screenshot {
-        let touchbar = status_for_shot.lock().board.has_touchbar;
-        save_png(&frame_for_shot.lock(), path, cli.screenshot_frame, touchbar)?;
+        let shape = status_for_shot.lock().board.body_shape();
+        save_png(&frame_for_shot.lock(), path, cli.screenshot_frame, shape)?;
         eprintln!("screenshot saved to {}", path.display());
     }
     if let Some(msg) = halted {
@@ -521,11 +521,11 @@ fn save_png(
     frame: &sim_api::Frame,
     path: &std::path::Path,
     bezel: Option<sim_api::Bezel>,
-    touchbar: bool,
+    shape: sim_api::BodyShape,
 ) -> Result<()> {
     let (w, h, ch, px) = match bezel {
         Some(bezel) => {
-            let (w, h, px) = frame.framed(touchbar, bezel);
+            let (w, h, px) = frame.framed(shape, bezel);
             (w, h, 4, px)
         }
         None => frame.viewer(None),
@@ -545,8 +545,13 @@ mod screenshot_tests {
         let cli = Cli::parse_from(
             ["trmnl-sim", "--screenshot", path.to_str().unwrap()].into_iter().chain(args.iter().copied()),
         );
-        save_png(&sim_api::Frame::new(800, 480), cli.screenshot.as_ref().unwrap(), cli.screenshot_frame, false)
-            .unwrap();
+        save_png(
+            &sim_api::Frame::new(800, 480),
+            cli.screenshot.as_ref().unwrap(),
+            cli.screenshot_frame,
+            sim_api::BodyShape::Chin,
+        )
+        .unwrap();
         let png = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         let be = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());

@@ -59,6 +59,7 @@ fn main() -> anyhow::Result<()> {
                 has_refresh_flashing: false,
                 has_fuel_gauge: false,
                 has_accelerometer: false,
+                ..Default::default()
             }
         };
     }
@@ -235,7 +236,8 @@ impl Fake {
             | Command::Gesture(_)
             | Command::SetWifiNetworks(_)
             | Command::SetPortalClient(_)
-            | Command::SetEthernet(_) => {}
+            | Command::SetEthernet(_)
+            | Command::ExtraButton { .. } => {}
             Command::PressRepeat { ms: dur, .. } => {
                 self.press_until = Some(self.t + ms(dur));
                 self.p.status.lock().button_down = true;
