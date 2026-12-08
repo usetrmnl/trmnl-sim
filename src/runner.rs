@@ -376,6 +376,23 @@ pub fn run(mut m: Box<dyn Machine>, ports: SimPorts, mut opts: RunnerOptions) ->
                     m.board().set_button(down);
                     ports.status.lock().button_down = down;
                 }
+                Command::SdCard { operation, reply } => {
+                    let result = match m.board().sd_slot() {
+                        Some(slot) => {
+                            let what = sd_operation_name(&operation);
+                            let r = slot.operate(operation);
+                            if let Some(what) = what.filter(|_| r.is_ok()) {
+                                ports.console.lock().push_sim(&what);
+                            }
+                            ports.status.lock().sd_card = slot.status();
+                            r
+                        }
+                        None => Err("this board has no SD card slot".into()),
+                    };
+                    // Loading or exporting a big image takes wall time: don't make up for it.
+                    rebase = true;
+                    let _ = reply.send(result);
+                }
                 Command::ExtraButton { index, down } => {
                     m.board().set_extra_button(index, down);
                     let mut st = ports.status.lock();
@@ -907,6 +924,7 @@ pub fn run(mut m: Box<dyn Machine>, ports: SimPorts, mut opts: RunnerOptions) ->
             let (busy, refreshes) = m.board().display_status(now);
             let charging = m.board().charging();
             let led = m.board().led();
+            let sd_card = m.board().sd_slot().map(|s| s.status()).unwrap_or_default();
             let net = m.net_status();
             let bluetooth = m.bluetooth().snapshot();
             let (programs, erases) = m.flash_stats();
@@ -932,6 +950,7 @@ pub fn run(mut m: Box<dyn Machine>, ports: SimPorts, mut opts: RunnerOptions) ->
             st.display_busy = busy;
             st.charging = charging;
             st.led = led;
+            st.sd_card = sd_card;
             st.display_refreshes = refreshes;
             st.boot_count = m.boot_count();
             st.flash_programs = programs;
@@ -1021,4 +1040,18 @@ fn set_faults(m: &mut dyn Machine, ports: &SimPorts, mut f: Faults) -> Faults {
     ports.console.lock().push_sim(&format!("faults: {}", f.summary()));
     ports.status.lock().faults = f.clone();
     f
+}
+
+/// The console line for an SD card change (None for reads).
+fn sd_operation_name(op: &sim_api::SdCardOperation) -> Option<String> {
+    use sim_api::SdCardOperation as Op;
+    Some(match op {
+        Op::InsertBlank { bytes } => format!("SD card inserted: a new {} MiB card", bytes >> 20),
+        Op::InsertImage(path) => format!("SD card inserted: {}", path.display()),
+        Op::InsertDir { dir, .. } => format!("SD card inserted: a new card with the files in {}", dir.display()),
+        Op::Eject => "SD card ejected".into(),
+        Op::WriteFile(path, data) => format!("SD card: wrote {path} ({} bytes) from the host", data.len()),
+        Op::Remove(path) => format!("SD card: deleted {path} from the host"),
+        Op::List | Op::ReadFile(_) | Op::Export(_) => return None,
+    })
 }

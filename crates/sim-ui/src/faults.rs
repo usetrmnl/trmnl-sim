@@ -43,6 +43,13 @@ impl SimApp {
                 ui.checkbox(&mut f.modem_unresponsive, "Unresponsive")
                     .on_hover_text("The 5 GHz modem stops answering AT commands");
             }
+            if board.has_sd_slot {
+                section(ui, "SD card");
+                ui.checkbox(&mut f.sd_write_protected, "Write-protected")
+                    .on_hover_text("The card refuses every write (WP_VIOLATION)");
+                ui.checkbox(&mut f.sd_unresponsive, "Unresponsive")
+                    .on_hover_text("The card never drives MISO, as if no card were there");
+            }
             if (!f.is_empty() || !wifi) && ui.small_button("Clear all faults").clicked() {
                 f = Faults::default();
                 wifi = true;

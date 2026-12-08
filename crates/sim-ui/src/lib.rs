@@ -11,6 +11,7 @@ mod launcher;
 mod portal;
 mod preferences;
 mod releases;
+mod sdcard;
 mod server;
 mod touch;
 
@@ -110,6 +111,8 @@ enum LeftTab {
     Faults,
     Nvs,
     Bluetooth,
+    /// Only on a board with a microSD slot.
+    SdCard,
     /// Only while the device's setup portal is up.
     Portal,
 }
@@ -119,6 +122,7 @@ impl LeftTab {
         match self {
             LeftTab::Server => "Server",
             LeftTab::Bluetooth => "BLE",
+            LeftTab::SdCard => "SD",
             LeftTab::Faults => "Faults",
             LeftTab::Nvs => "NVS",
             LeftTab::Portal => "Portal",
@@ -129,6 +133,7 @@ impl LeftTab {
         match self {
             LeftTab::Server => "The built-in TRMNL server: serve your own images to the device",
             LeftTab::Bluetooth => "The mock Bluetooth controller: advertisement and a manual central",
+            LeftTab::SdCard => "The microSD card slot: insert or eject a card, edit its files",
             LeftTab::Faults => "Network, flash and hardware faults",
             LeftTab::Nvs => "Saved firmware preferences in live NVS flash",
             LeftTab::Portal => "The device's WiFi setup page",
@@ -191,6 +196,7 @@ struct SimApp {
     console: ConsoleView,
     show_console: bool,
     preferences: preferences::PreferencesPanel,
+    sd_card: sdcard::SdCardPanel,
     bluetooth: bluetooth::BluetoothPanel,
     zoom: Zoom,
     /// The user picked a zoom preset (disables the initial auto-fit fallback).
@@ -240,6 +246,7 @@ impl SimApp {
             h,
             show_console: true,
             preferences: preferences::PreferencesPanel::default(),
+            sd_card: sdcard::SdCardPanel::default(),
             bluetooth: bluetooth::BluetoothPanel::default(),
             zoom: if opts.scale > 0.0 { Zoom::Fixed(opts.scale) } else { Zoom::Fit },
             zoom_user_set: false,
@@ -297,10 +304,13 @@ impl SimApp {
     /// marks a tab with something live: the mock server running, the firmware advertising or
     /// a central connected, a fault on.
     fn left_tabs(&mut self, ui: &mut Ui) {
-        let tabs = [LeftTab::Server, LeftTab::Faults, LeftTab::Nvs, LeftTab::Bluetooth, LeftTab::Portal];
+        let tabs =
+            [LeftTab::Server, LeftTab::Faults, LeftTab::Nvs, LeftTab::Bluetooth, LeftTab::SdCard, LeftTab::Portal];
         let (has_server, has_portal) = (self.server.is_some(), self.portal.is_some());
+        let has_sd_slot = self.status.board.has_sd_slot;
         let available = |t: &LeftTab| match t {
             LeftTab::Server => has_server,
+            LeftTab::SdCard => has_sd_slot,
             LeftTab::Portal => has_portal,
             _ => true,
         };
@@ -310,6 +320,7 @@ impl SimApp {
                 LeftTab::Server => self.server.as_ref().is_some_and(|s| s.is_running()),
                 LeftTab::Bluetooth => self.status.bluetooth.advertising || self.status.bluetooth.connection.is_some(),
                 LeftTab::Faults => self.faults_on(),
+                LeftTab::SdCard => self.status.sd_card.inserted,
                 LeftTab::Nvs | LeftTab::Portal => false,
             };
             let label = if starred { format!("{}*", tab.label()) } else { tab.label().to_string() };
@@ -1210,6 +1221,7 @@ impl eframe::App for SimApp {
                     LeftTab::Bluetooth => self.bluetooth.ui(ui, &self.h, &self.status.bluetooth),
                     LeftTab::Faults => self.faults_tab(ui),
                     LeftTab::Nvs => self.preferences.ui(ui, &self.h),
+                    LeftTab::SdCard => self.sd_card.ui(ui, &self.h, self.status.sd_card),
                     LeftTab::Portal => {
                         if let Some(p) = &mut self.portal {
                             p.ui(ui, frame);
@@ -1678,6 +1690,52 @@ mod render_tests {
         h.get_by_label("MTU rsp 512 · 03 00 02");
         h.get_by_label("Notification 0x002a · 1b 2a 00 01");
         save(&mut h, "bluetooth");
+    }
+
+    #[test]
+    fn sd_tab_inserts_a_card_and_lists_its_files() {
+        use egui_kittest::kittest::Queryable;
+        use sim_api::{SdCardOperation as Op, SdCardReply as Reply};
+        let (mut h, ports) = harness(800, 480, BoardInfo::default(), false);
+        h.run_steps(3);
+        assert!(h.query_by_label("SD").is_none(), "no slot, no tab");
+        ports.status.lock().board.has_sd_slot = true;
+        h.run_steps(3);
+        h.get_by_label("SD").click();
+        h.run_steps(3);
+        h.get_by_label("Insert new card").click();
+        h.run_steps(3);
+        let reply = ports
+            .commands
+            .try_iter()
+            .find_map(|c| match c {
+                Command::SdCard { operation: Op::InsertBlank { bytes }, reply } => Some((bytes, reply)),
+                _ => None,
+            })
+            .map(|(bytes, reply)| {
+                assert_eq!(bytes, 256 << 20);
+                reply
+            })
+            .expect("Insert sends a new card");
+        reply.send(Ok(Reply::Done)).unwrap();
+        ports.status.lock().sd_card = sim_api::SdCardStatus { inserted: true, bytes: 256 << 20, reads: 3, writes: 0 };
+        h.run_steps(3);
+        h.get_by_label("Inserted a new 256 MiB card");
+        let reply = ports
+            .commands
+            .try_iter()
+            .find_map(|c| match c {
+                Command::SdCard { operation: Op::List, reply } => Some(reply),
+                _ => None,
+            })
+            .expect("a card in the slot is listed");
+        let file = |path: &str, size, dir| sim_api::SdFile { path: path.into(), size, dir };
+        reply.send(Ok(Reply::Files(vec![file("/images", 0, true), file("/images/a.bmp", 1536, false)]))).unwrap();
+        h.run_steps(3);
+        h.get_by_label("/images/a.bmp");
+        h.get_by_label("1.5 KiB");
+        h.get_by_label("SD*");
+        save(&mut h, "sdcard");
     }
 
     #[test]

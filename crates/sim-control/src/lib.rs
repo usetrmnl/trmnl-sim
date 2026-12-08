@@ -51,6 +51,7 @@ pub mod faults;
 mod mcp;
 mod mock;
 mod preferences;
+mod sdcard;
 pub mod wifi;
 
 use std::net::SocketAddr;
@@ -160,6 +161,7 @@ fn route(h: &SimHandle, method: &Method, path: &str, q: &[(String, String)], bod
     let ok = || Ok(json_reply(200, json!({ "ok": true })));
     match (method, path) {
         (Method::Get | Method::Put | Method::Delete, "/preferences") => preferences::route(h, method, body),
+        (_, "/sdcard" | "/sdcard/file" | "/sdcard/export") => sdcard::route(h, method, path, q, body),
         (Method::Get, "/status") => Ok(json_reply(200, status_json(h))),
         (Method::Post, "/bluetooth/connect" | "/bluetooth/disconnect" | "/bluetooth/att" | "/bluetooth/receive") => {
             let b = body_json(body)?;
@@ -477,6 +479,7 @@ fn status_json(h: &SimHandle) -> Value {
             "has_refresh_flashing": st.board.has_refresh_flashing,
             "has_accelerometer": st.board.has_accelerometer,
             "has_led": st.board.has_led,
+            "has_sd_slot": st.board.has_sd_slot,
             "extra_buttons": st.board.extra_buttons,
             "bezel": st.board.default_bezel.name(),
         },
@@ -492,6 +495,10 @@ fn status_json(h: &SimHandle) -> Value {
         "button_down": st.button_down,
         "extra_buttons_down": st.board.extra_buttons.iter().enumerate()
             .filter(|(i, _)| st.extra_buttons_down >> i & 1 != 0).map(|(_, n)| n.clone()).collect::<Vec<_>>(),
+        "sd_card": st.board.has_sd_slot.then(|| json!({
+            "inserted": st.sd_card.inserted, "bytes": st.sd_card.bytes,
+            "reads": st.sd_card.reads, "writes": st.sd_card.writes,
+        })),
         "led": st.board.has_led.then(|| format!("#{:02x}{:02x}{:02x}", st.led[0], st.led[1], st.led[2])),
         "bluetooth": {
             "active": st.bluetooth.active,

@@ -40,6 +40,7 @@ gimli = { version = "0.34", default-features = false, features = [
     "std",
 ] }
 cpp_demangle = "0.5"
+fatfs = { version = "0.3.6", default-features = false, features = ["std", "alloc"] }
 
 [profile.dev]
 opt-level = 2

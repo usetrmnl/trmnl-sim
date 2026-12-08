@@ -4,6 +4,7 @@ pub mod esp_at_modem;
 pub mod frame_epd;
 pub mod i2c;
 pub mod parallel_epd;
+pub mod sd_card;
 pub mod spi_flash;
 pub mod ssd16xx;
 pub mod uc8179;

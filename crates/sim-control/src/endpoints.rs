@@ -260,8 +260,27 @@ pub static ENDPOINTS: &[Endpoint] = &[
             body("touch_bar", Ty::Enum(&["reset", "lockup", "ati_error"]), "touch bar controller fault").nullable(),
             body("gauge_reset", Ty::Boolean, "the fuel gauge lost its state").nullable(),
             body("chip_temp_c", Ty::Number, "chip temperature sensor reading (°C)").nullable(),
+            body("sd_write_protected", Ty::Boolean, "the SD card refuses writes (write error, WP violation in its status)").nullable(),
+            body("sd_unresponsive", Ty::Boolean, "the SD card stops answering (MISO stays high)").nullable(),
         ]),
     ep(Method::Delete, "/faults", "faults_clear", "Clear all injected faults."),
+    ep(Method::Get, "/sdcard", "sdcard", "The microSD card slot (TRMNL Frame): whether a card is in, its size, blocks the firmware read and wrote, and its files (read from its FAT file system like a card reader would).") ,
+    ep(Method::Post, "/sdcard", "sdcard_set", "Insert a card (a new formatted one, one with a copy of a directory's files, or a copy of a raw image file) or eject it.")
+        .params(&[
+            body("inserted", Ty::Boolean, "true inserts a card, false ejects it").required(),
+            body("dir", Ty::String, "a directory on the simulator's machine: a new card with a copy of its files"),
+            body("image", Ty::String, "a raw card image on the simulator's machine to insert a copy of (default: a new card)"),
+            body("size_mb", Ty::Integer, "size of a new card in MiB (default 256; with dir, bigger if the files need it), formatted with one FAT partition"),
+        ]),
+    ep(Method::Get, "/sdcard/file", "sdcard_read_file", "Read a file from the SD card, as base64.")
+        .params(&[query("path", Ty::String, "path on the card, e.g. /images/a.png").required()]),
+    ep(Method::Put, "/sdcard/file", "sdcard_write_file", "Create or replace a file on the SD card (and the directories on its way). The firmware may not notice while it has the card mounted.")
+        .params(&[query("path", Ty::String, "path on the card, e.g. /images/a.png").required()])
+        .raw_body("the file's contents"),
+    ep(Method::Delete, "/sdcard/file", "sdcard_delete_file", "Delete a file or an empty directory from the SD card.")
+        .params(&[query("path", Ty::String, "path on the card").required()]),
+    ep(Method::Post, "/sdcard/export", "sdcard_export", "Write the whole SD card to a raw image file on the simulator's machine.")
+        .params(&[body("path", Ty::String, "absolute path of the image to write").required()]),
     ep(Method::Post, "/bluetooth/connect", "bluetooth_connect", "Connect a BLE central to the advertising firmware; returns a connection token."),
     ep(Method::Post, "/bluetooth/disconnect", "bluetooth_disconnect", "Disconnect the BLE central.")
         .params(&[CONNECTION]),

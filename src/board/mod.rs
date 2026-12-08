@@ -65,6 +65,10 @@ pub trait Board: Send {
     fn set_button(&mut self, down: bool);
     /// One of `BoardInfo::extra_buttons` held down or released.
     fn set_extra_button(&mut self, _index: usize, _down: bool) {}
+    /// The microSD card slot (boards with `BoardInfo::has_sd_slot`).
+    fn sd_slot(&mut self) -> Option<&mut crate::devices::sd_card::SdSlot> {
+        None
+    }
     /// The status LED's color as seen (boards with `BoardInfo::has_led`).
     fn led(&self) -> [u8; 3] {
         [0; 3]

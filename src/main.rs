@@ -169,6 +169,11 @@ struct Cli {
     /// `--ethernet='{"dhcp":false}'` (link but no address) or `'{"link":false}'` (no cable).
     #[arg(long, value_name = "JSON", num_args = 0..=1, require_equals = true, default_missing_value = "{}")]
     ethernet: Option<String>,
+    /// Put a microSD card in the board's slot (TRMNL Frame): a size such as 256M or 2G for a
+    /// new card formatted with one FAT partition; a directory, for a new card with a copy of
+    /// its files; or a raw image file. The card is a copy (POST /sdcard/export saves it).
+    #[arg(long, value_name = "IMAGE|SIZE")]
+    sd_card: Option<String>,
     /// Inject faults from the start: JSON as for POST /faults, e.g. '{"net":{"dns":"servfail"}}'
     /// (repeatable; later ones are merged into earlier ones).
     #[arg(long, value_name = "JSON")]
@@ -413,6 +418,13 @@ fn main() -> Result<()> {
         machine.set_ethernet(a).map_err(|e| anyhow::anyhow!("--ethernet: {e}"))?;
     }
 
+    if let Some(spec) = &cli.sd_card {
+        let op = sd_card_spec(spec);
+        let slot =
+            machine.board().sd_slot().ok_or_else(|| anyhow::anyhow!("--sd-card: this board has no SD card slot"))?;
+        slot.operate(op).map_err(|e| anyhow::anyhow!("--sd-card: {e}"))?;
+    }
+
     let fw_id = savepoint::FirmwareId { name: fw.name.clone(), elf_sha256: fw.elf_sha256 };
     if let Some(sp) = &restore {
         sp.check_compatible(&fw_id, &machine.board().info().name)?;
@@ -515,6 +527,28 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// `--sd-card`: a size (digits and K/M/G, binary units) for a new card, else an image path.
+fn sd_card_spec(spec: &str) -> sim_api::SdCardOperation {
+    let path = std::path::Path::new(spec);
+    if path.is_dir() {
+        return sim_api::SdCardOperation::InsertDir { dir: path.into(), bytes: 256 << 20 };
+    }
+    if !path.exists() {
+        let s = spec.trim().trim_end_matches(['B', 'b']).trim_end_matches('i');
+        let (digits, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
+        let shift = match unit.to_ascii_uppercase().as_str() {
+            "K" => Some(10),
+            "" | "M" => Some(20),
+            "G" => Some(30),
+            _ => None,
+        };
+        if let (Ok(n), Some(shift)) = (digits.parse::<u64>(), shift) {
+            return sim_api::SdCardOperation::InsertBlank { bytes: n << shift };
+        }
+    }
+    sim_api::SdCardOperation::InsertImage(spec.into())
+}
+
 /// Write the panel as seen by a viewer (gray: 0 = black ink, 255 = paper; or RGB).
 /// The panel as a viewer sees it, or inside the device frame when a bezel color is given.
 fn save_png(
@@ -556,6 +590,21 @@ mod screenshot_tests {
         std::fs::remove_file(&path).unwrap();
         let be = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
         (be(16), be(20), png[25])
+    }
+
+    #[test]
+    fn sd_card_specs_are_sizes_or_images() {
+        use sim_api::SdCardOperation as Op;
+        let blank = |s| match sd_card_spec(s) {
+            Op::InsertBlank { bytes } => Some(bytes),
+            _ => None,
+        };
+        assert_eq!(blank("256M"), Some(256 << 20));
+        assert_eq!(blank("2G"), Some(2 << 30));
+        assert_eq!(blank("2GiB"), Some(2 << 30));
+        assert_eq!(blank("64"), Some(64 << 20), "MiB by default");
+        assert!(matches!(sd_card_spec("cards/frame.img"), Op::InsertImage(p) if p.ends_with("frame.img")));
+        assert!(matches!(sd_card_spec("src"), Op::InsertDir { dir, .. } if dir.ends_with("src")));
     }
 
     #[test]

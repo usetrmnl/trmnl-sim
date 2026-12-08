@@ -80,6 +80,8 @@ pub fn merge_faults(base: &Faults, v: &Value) -> Result<Faults, String> {
                 }
             }
             "gauge_reset" => f.gauge_reset = flag(v, k)?,
+            "sd_write_protected" => f.sd_write_protected = flag(v, k)?,
+            "sd_unresponsive" => f.sd_unresponsive = flag(v, k)?,
             "chip_temp_c" => {
                 f.chip_temp_c = match v {
                     Value::Null => None,
@@ -213,6 +215,8 @@ pub fn faults_json(f: &Faults) -> Value {
         "touch_bar": f.touch_bar.map(|t| t.name()),
         "gauge_reset": f.gauge_reset,
         "chip_temp_c": f.chip_temp_c,
+        "sd_write_protected": f.sd_write_protected,
+        "sd_unresponsive": f.sd_unresponsive,
     })
 }
 

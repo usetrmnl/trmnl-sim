@@ -327,6 +327,9 @@ impl Fake {
                     let _ = tx.send(Ok(elf.display().to_string()));
                 }
             }
+            Command::SdCard { reply, .. } => {
+                let _ = reply.send(Err("the demo has no SD card slot".into()));
+            }
             Command::Quit => {}
         }
     }

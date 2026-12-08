@@ -146,6 +146,8 @@ faults:
 | Chip temperature | `{"chip_temp_c": 60}` | the on-chip sensor reads this instead of 25 °C |
 | Fuel gauge | `{"gauge_reset": true}` | X, Frame: the BQ27427 has a power-on reset (once) |
 | Touch bar | `{"touch_bar": "reset"}` | X: the IQS323 resets (once); `"lockup"`, `"ati_error"` |
+| SD card write-protected | `{"sd_write_protected": true}` | Frame: the card refuses every write (data response 0x0D, WP_VIOLATION in CMD13) |
+| SD card unresponsive | `{"sd_unresponsive": true}` | Frame: the card never drives MISO, as if the slot were empty |
 
 `POST /faults` merges (`null` clears one) and `DELETE /faults` clears all. Faults are the
 environment, not device state: save points don't record them. Network faults also apply to
@@ -207,6 +209,30 @@ main button, and `POST /button {"down": true, "button": "BTN4"}` holds one. The 
 (cathodes on the expander pulled low) is `led` in `/status` and glows next to the buttons in
 the window. The window draws the Frame as a picture frame, the same bezel on all four sides, in
 oak by default (walnut, black and white in the Display section).
+
+### SD cards
+
+The Frame has a microSD slot on its panel's SPI bus, selected by expander 1's pin 8 (the
+firmware's `FrameSDInit`, lib/frame/src/epd.cpp, drives it low and passes the Arduino SD
+library a dummy CS). The card is an SDHC card in SPI mode (`src/devices/sd_card.rs`): the
+library's whole set (CMD0/8/58, ACMD41, CSD v2, CMD13, single and multi block reads and
+writes, ACMD22/23) with CRCs checked once CMD59 turns them on. The slot is empty unless a card
+is put in:
+
+- `--sd-card 256M` (or `POST /sdcard {"inserted": true, "size_mb": 256}`, or the window's SD
+  tab): a new card formatted as the SD Association's formatter would, one FAT partition (FAT16
+  below 512 MiB, else FAT32) at 4 MiB;
+- `--sd-card <folder>` (`"dir"`, the SD tab's *Insert folder…*): a new card with a copy of a
+  host folder's files and subfolders, sized to fit them (dotfiles are skipped);
+- `--sd-card card.img` (`"image"`, *Insert image…*): a copy of a raw card image, from *Save
+  image…* or `POST /sdcard/export {"path": "card.img"}`, or `dd` of a real card. The file is
+  never changed.
+
+Cards are sparse in memory, so a 32 GiB one costs only the blocks written. `GET /sdcard` lists
+the files, `PUT /sdcard/file?path=/a.bmp` writes one (creating its directories),
+`GET /sdcard/file?path=` reads one and `DELETE` removes it; the window's SD tab does the same.
+The firmware caches the FAT it has mounted, so change files while it sleeps or before it
+mounts the card. Save points keep the card and its contents.
 
 ### USB Ethernet
 
@@ -293,6 +319,7 @@ the current one.
 | `--wifi-networks JSON` | Access points in range, replacing the defaults (`ssid`, `password`, `rssi`, `channel`, `open`, `internet`, `enterprise`) |
 | `--ethernet[=JSON]` | ESP32-S3: a [USB Ethernet](#usb-ethernet) adapter in the USB port from the start; JSON as for `POST /ethernet` (`{"link": false}`, `{"dhcp": false}`) |
 | `--faults JSON` | Inject [faults](#fault-injection) from the start (repeatable, merged) |
+| `--sd-card SIZE\|DIR\|IMAGE` | Frame: an [SD card](#sd-cards) in the slot: new (`256M`, `2G`), a copy of a folder's files, or a copy of a raw image |
 
 The default networks are **TRMNL-Sim** (any password) and **Neighbors WiFi** (`hunter2hunter2`);
 **TRMNL-Sim-5G** (channel 36) is seen only by 5 GHz radios (the C5 and the X's modem, which
@@ -511,6 +538,10 @@ build; restoring onto another build, or saving mid-refresh, is refused.
 | `GET /memcheck` | with `--memcheck`: violations, suppressed ones, heap statistics, stack marks |
 | `GET /faults` | injected faults, power losses, flash counts, the partition table |
 | `POST /faults {...}`, `DELETE /faults` | merge [faults](#fault-injection); clear them all |
+| `GET /sdcard` | the [SD card](#sd-cards) slot: whether a card is in, its size, block reads and writes, its files |
+| `POST /sdcard {"inserted": bool, "size_mb": N, "dir": str, "image": str}` | insert a new card, one with a copy of a folder's files, or a copy of an image; `false` ejects |
+| `GET /sdcard/file?path=`, `PUT /sdcard/file?path=`, `DELETE /sdcard/file?path=` | read (base64 in JSON), write (the raw body) or delete a file on the card |
+| `POST /sdcard/export {"path": str}` | save the card as a raw image |
 | `POST /mcp` | the [MCP server](#mcp-server) |
 
 The endpoints are listed once, in `crates/sim-control/src/endpoints.rs`: the HTTP server
@@ -673,7 +704,8 @@ trmnl-sim (bin)        CLI, runner (pacing, power states, commands)
 ├─ devices/            e-paper controllers (UC8179/UC81xx, SSD16xx, dual-CS, parallel, the Frame's eight
 │                      E2803s), SPI NOR flash, ESP-AT modem, I2C chips (TCA9535/TCA9555, TPS65185,
 │                      IST9201, IQS323, BQ27427, BMA530, BQ27220, AXP2101, M5Stack PY32 and M5IOE1),
-│                      USB devices (the RTL8153 Ethernet adapter)
+│                      USB devices (the RTL8153 Ethernet adapter), SPI-mode SD cards with FAT
+│                      volumes (sd_card.rs)
 ├─ coverage/           executed-instruction bitmaps, DWARF line mapping, lcov output
 ├─ hle/                ESP-IDF function replacements by ELF symbol (WiFi driver, sleep,
 │                      ADC), ISA-neutral; hooks can call back into guest code or wrap it
@@ -707,7 +739,7 @@ found this way.
 ## Limitations
 
 - ESP32-C3, ESP32-S3 and ESP32-C5 only (no classic ESP32). BYOD boards model what the
-  firmware uses: no SD cards, touch panels or power latches; charging only on the X, gen 2 and
+  firmware uses: no SD cards (only the Frame's slot), touch panels or power latches; charging only on the X, gen 2 and
   Frame.
 - ESP32-C5: no ADC (HLE'd through `analogRead*`), LP core or PARLIO RX; the ECDSA accelerator
   only verifies; no WiFi 6 details or BLE.
@@ -726,7 +758,8 @@ found this way.
   status, temperature, power and VCOM reads), not a datasheet's; the LED's PWM brightness (it
   shows full on) and
   the expanders' interrupt lines are not modelled; the power rails' order and timing are not
-  checked (only the PMIC's PG).
+  checked (only the PMIC's PG). SD cards are SPI mode only (no SDMMC host or 4-bit bus), with
+  no card-detect switch, instant writes and no erase commands.
 - Timing counts instructions (1 per cycle), not cycles; flash operations are instant.
 - The e-paper model is exact in pixels but approximate in grays and ghosting; the 4-color
   refresh is a fixed frame sequence.

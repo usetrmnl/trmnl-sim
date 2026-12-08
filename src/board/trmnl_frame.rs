@@ -17,6 +17,7 @@ use crate::devices::i2c::I2cBus;
 use crate::devices::i2c::bq27427::Bq27427;
 use crate::devices::i2c::ist9201::Ist9201;
 use crate::devices::i2c::tca9535::Tca9535;
+use crate::devices::sd_card::SdSlot;
 use crate::savepoint::{StateReader, StateWriter};
 
 /// The PlatformIO environment that builds the Frame firmware.
@@ -48,6 +49,10 @@ const EXP1_CS: [u8; 8] = [3, 2, 1, 0, 7, 6, 5, 4];
 /// Expander 1: the BQ25616 charger's STAT (low = charging) and PG (low = USB power).
 const EXP1_CHARGER_STAT: u8 = 14;
 const EXP1_CHARGER_PG: u8 = 15;
+/// Expander 1: the microSD card's chip select (EXP1_CS_SD_CARD), active low. It shares the
+/// panel's SPI bus; FrameSDInit() drives it low and hands `SD.begin()` GPIO7, a QSPI data
+/// line the card isn't on, so the card hears the bus for as long as the pin stays low.
+const EXP1_CS_SD: u8 = 8;
 /// Expander 2: the LED's cathodes (low = on; its anode is PWM on GPIO23).
 const EXP2_LED: [(u8, &str); 3] = [(11, "red"), (7, "green"), (2, "blue")];
 /// Expander 2: the controllers' 3.3 V supply and their shared RST (low = reset).
@@ -67,6 +72,8 @@ pub struct TrmnlFrame {
     /// The expanders are powered (GPIO24 driven high).
     exp_powered: bool,
     led: u8,
+    pub sd: SdSlot,
+    sd_selected: bool,
     last_now: u64,
 }
 
@@ -89,6 +96,8 @@ impl TrmnlFrame {
             battery_mv: 4000,
             exp_powered: false,
             led: 0,
+            sd: SdSlot::default(),
+            sd_selected: false,
             last_now: 0,
         };
         b.apply_inputs();
@@ -165,6 +174,14 @@ impl TrmnlFrame {
         self.panel.set_reset(now, low(exp2, EXP2_EPD_RST));
         let selected = EXP1_CS.iter().enumerate().filter(|&(_, &pin)| low(exp1, pin)).fold(0u8, |m, (k, _)| m | 1 << k);
         self.panel.set_selected(selected);
+        let sd_selected = low(exp1, EXP1_CS_SD);
+        if self.sd_selected
+            && !sd_selected
+            && let Some(card) = &mut self.sd.card
+        {
+            card.deselect();
+        }
+        self.sd_selected = sd_selected;
         self.panel.set_rails(rails);
         let led =
             EXP2_LED.iter().enumerate().filter(|&(_, &(pin, _))| low(exp2, pin)).fold(0u8, |m, (i, _)| m | 1 << i);
@@ -220,7 +237,13 @@ impl Board for TrmnlFrame {
             return vec![0xff; miso_len];
         }
         self.sync(now);
-        self.panel.spi(now, mosi, miso_len)
+        let panel = self.panel.spi(now, mosi, miso_len);
+        let card = match &mut self.sd.card {
+            Some(card) if self.sd_selected => card.spi(mosi, miso_len),
+            _ => return panel,
+        };
+        // MISO: the card alone, or wired-AND with controllers selected at the same time.
+        if self.panel.driving_miso() { panel.iter().zip(card).map(|(p, c)| p & c).collect() } else { card }
     }
 
     fn i2c_start(&mut self, now: u64, bus: u8, addr: u8, read: bool) -> bool {
@@ -286,6 +309,7 @@ impl Board for TrmnlFrame {
             default_bezel: sim_api::Bezel::Oak,
             extra_buttons: EXTRA_BUTTONS.iter().map(|(name, _)| name.to_string()).collect(),
             has_led: true,
+            has_sd_slot: true,
             ..Default::default()
         }
     }
@@ -315,7 +339,12 @@ impl Board for TrmnlFrame {
         self.panel.flashing = on;
     }
 
+    fn sd_slot(&mut self) -> Option<&mut SdSlot> {
+        Some(&mut self.sd)
+    }
+
     fn set_faults(&mut self, faults: &sim_api::Faults) {
+        self.sd.set_faults(faults.sd_write_protected, faults.sd_unresponsive);
         self.i2c.absent = faults.i2c_absent.clone();
         self.panel.busy_stuck = faults.panel_busy_stuck;
         if faults.gauge_reset
@@ -344,6 +373,7 @@ impl Board for TrmnlFrame {
         w.u64(self.out);
         w.u64(self.oe);
         w.section(|w| self.panel.save_state(w, powered));
+        w.section(|w| self.sd.save_state(w, powered));
         if powered {
             w.bool(self.exp_powered);
             w.section(|w| self.i2c.save_state(w));
@@ -356,6 +386,8 @@ impl Board for TrmnlFrame {
         self.out = r.u64()?;
         self.oe = r.u64()?;
         r.section(|r| self.panel.restore_state(r, powered))?;
+        r.section(|r| self.sd.restore_state(r, powered))?;
+        self.sd_selected = false;
         self.i2c = Self::new_i2c();
         self.exp_powered = false;
         if powered {
@@ -407,6 +439,28 @@ mod tests {
         b.spi_transfer(1_000_000, 2, &[0x04], 0);
         assert!(pin(&mut b, 2_000_000, GPIO_EPD_BUSY));
         assert!(!pin(&mut b, 100_000_000, GPIO_EPD_BUSY));
+    }
+
+    #[test]
+    fn the_sd_card_answers_while_its_expander_pin_is_low() {
+        use crate::devices::sd_card::{SdMedia, crc7};
+        let mut b = TrmnlFrame::new();
+        b.sd.insert(SdMedia::blank(8 << 20));
+        b.gpio_out(0, 1 << GPIO_EXP_EN, 1 << GPIO_EXP_EN);
+        let mut cmd0 = vec![0x40, 0, 0, 0, 0, 0];
+        cmd0[5] = crc7(&cmd0[..5]) << 1 | 1;
+        // Not selected: the bus is the panel's (nothing selected there either: MISO low).
+        b.spi_transfer(0, 2, &cmd0, 0);
+        assert_eq!(b.spi_transfer(0, 2, &[0xff; 2], 2), [0, 0]);
+        // FrameSDInit: EXP1_CS_SD_CARD (P1_0) an output driven low
+        assert!(write(&mut b, EXP1, 0x03, !1));
+        assert!(write(&mut b, EXP1, 0x07, !1));
+        b.spi_transfer(0, 2, &cmd0, 0);
+        assert_eq!(b.spi_transfer(0, 2, &[0xff; 2], 2), [0xff, 0x01], "N_CR, then R1 idle");
+        // Deselected again: the card lets go of MISO.
+        assert!(write(&mut b, EXP1, 0x03, 0xff));
+        assert_eq!(b.spi_transfer(0, 2, &[0xff], 1), [0]);
+        assert!(b.sd_slot().is_some());
     }
 
     #[test]

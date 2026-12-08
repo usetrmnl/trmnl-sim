@@ -285,6 +285,11 @@ impl FrameEpd {
         self.powered && !self.in_reset
     }
 
+    /// A controller is selected and powered, so drives MISO.
+    pub fn driving_miso(&self) -> bool {
+        self.live() && self.selected != 0
+    }
+
     /// Bytes on the bus (MOSI), returning MISO: what the one selected controller answers
     /// (several answer wired-AND, none leaves MISO low).
     pub fn spi(&mut self, now: u64, mosi: &[u8], miso_len: usize) -> Vec<u8> {
