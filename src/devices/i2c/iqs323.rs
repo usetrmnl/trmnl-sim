@@ -52,6 +52,13 @@
 //! keeps its touch bit set until a transaction that read SYSTEM_STATUS ends,
 //! even if the finger already lifted, so a short front-end click is still seen
 //! by the wake stub; the release then raises its own event.
+//!
+//! # Drift (fault)
+//! [`Iqs323::set_drift`] makes a pad drift off its baseline, as on X touch bars
+//! that tap themselves (one read 11% below its long-term average): its counts
+//! read 11% below its LTA and it reports a touch of `touch_ns` every `every_ns`,
+//! exactly like a finger. A reset (SW_RESET, MCLR, power-on) or a re-ATI
+//! recalibrates the pad and ends it.
 
 use super::I2cDevice;
 use crate::savepoint::{StateReader, StateWriter};
@@ -177,6 +184,14 @@ pub struct Iqs323Stats {
     pub resets: u32,
 }
 
+/// A drifting pad, see the module docs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Drift {
+    pub zone: usize,
+    pub every_ns: u64,
+    pub touch_ns: u64,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EventKind {
     Touch,
@@ -208,6 +223,12 @@ pub struct Iqs323 {
     ati_error: bool,
     /// Fault: the lock-up check register (0xFE) no longer reads 0xEE.
     pub lockup: bool,
+    /// Fault: the drift as last set, and whether the pad is still off its baseline.
+    drift: Option<Drift>,
+    drifting: bool,
+    /// The drifting pad's next touch, and the end of the one in progress.
+    phantom_at: Option<u64>,
+    phantom_release_at: Option<u64>,
     ati_until: Option<u64>,
     boot_until: Option<u64>,
     fingers: [bool; 3],
@@ -258,6 +279,10 @@ impl Iqs323 {
             show_reset: true,
             ati_error: false,
             lockup: false,
+            drift: None,
+            drifting: false,
+            phantom_at: None,
+            phantom_release_at: None,
             ati_until: None,
             boot_until: None,
             fingers: [false; 3],
@@ -382,6 +407,26 @@ impl Iqs323 {
         self.ati_error = true;
     }
 
+    /// Fault: a pad drifts (see the module docs); `None` ends it. Setting the drift it
+    /// already has changes nothing, so one recalibrated away stays away while the fault
+    /// stays set.
+    pub fn set_drift(&mut self, now: u64, drift: Option<Drift>) {
+        self.advance(now);
+        if drift == self.drift {
+            return;
+        }
+        self.recalibrate();
+        self.drift = drift;
+        self.drifting = drift.is_some();
+        self.phantom_at = drift.map(|d| now + d.every_ns);
+    }
+
+    /// Whether a pad is still drifting (the drift fault is set and no reset or re-ATI
+    /// recalibrated it since).
+    pub fn drifting(&self) -> bool {
+        self.drifting
+    }
+
     pub fn show_reset(&self) -> bool {
         self.show_reset
     }
@@ -434,7 +479,23 @@ impl Iqs323 {
         }
     }
 
+    /// The drifting pad is back on its baseline: its touch in progress ends, with no event
+    /// (the chip is resetting or re-tuning).
+    fn recalibrate(&mut self) {
+        self.drifting = false;
+        self.phantom_at = None;
+        if self.phantom_release_at.take().is_some()
+            && let Some(d) = self.drift
+        {
+            self.fingers[d.zone] = false;
+            if !self.any_down() {
+                self.down_since = None;
+            }
+        }
+    }
+
     fn reset(&mut self, now: u64) {
+        self.recalibrate();
         self.regs = default_regs();
         self.show_reset = true;
         self.ati_error = false;
@@ -498,7 +559,7 @@ impl Iqs323 {
     }
 
     /// Candidate timed events in priority order (for equal times).
-    fn timers(&self) -> [Option<u64>; 6] {
+    fn timers(&self) -> [Option<u64>; 8] {
         [
             self.boot_until,
             self.ati_until,
@@ -506,6 +567,8 @@ impl Iqs323 {
             if self.window_open || self.boot_until.is_some() { None } else { self.open_at },
             if self.window_open && !self.in_txn { Some(self.window_opened_at + self.window_timeout()) } else { None },
             if self.event_mode() || self.window_open || self.boot_until.is_some() { None } else { self.stream_next },
+            self.phantom_at,
+            self.phantom_release_at,
         ]
     }
 
@@ -538,7 +601,21 @@ impl Iqs323 {
                     self.unreported_event = false;
                     self.close_window(t);
                 }
-                _ => self.open_window(t),
+                5 => self.open_window(t),
+                6 => {
+                    let d = self.drift.expect("drift set");
+                    self.phantom_at = Some(t + d.every_ns);
+                    // A finger already there keeps it touched
+                    if !self.fingers[d.zone] {
+                        self.phantom_release_at = Some(t + d.touch_ns);
+                        self.touch(t, d.zone, true);
+                    }
+                }
+                _ => {
+                    self.phantom_release_at = None;
+                    let zone = self.drift.expect("drift set").zone;
+                    self.touch(t, zone, false);
+                }
             }
         }
     }
@@ -597,6 +674,8 @@ impl Iqs323 {
                     lta
                 } else if self.touch_reported(ch) {
                     lta + 80
+                } else if self.drifting && self.drift.is_some_and(|d| d.zone == ch) {
+                    lta - lta * 11 / 100
                 } else {
                     lta
                 }
@@ -695,6 +774,7 @@ impl I2cDevice for Iqs323 {
         self.txn_read_status = false;
         self.txn_read_gestures = false;
         self.fingers = [false; 3];
+        self.phantom_release_at = None;
         self.down_since = None;
         self.hold_fired = false;
         Ok(())
@@ -789,6 +869,7 @@ impl I2cDevice for Iqs323 {
         if cmd & SC_RE_ATI != 0 {
             self.ati_until = Some(now + self.cfg.ati_duration_ns);
             self.ati_error = false;
+            self.recalibrate();
         }
         // 5. Force-communication request.
         if !self.window_at_start
@@ -1325,6 +1406,48 @@ mod tests {
         let d = fw.task_run().unwrap();
         assert_eq!(d[0] & ST_SLIDER_EVENT, ST_SLIDER_EVENT);
         assert_eq!(d[2] & (G_SWIPE_NEG | G_EVENT), G_SWIPE_NEG | G_EVENT);
+    }
+
+    #[test]
+    fn drifting_pad_taps_itself_until_reset() {
+        let mut fw = initialized_fw();
+        fw.set_sysctl_bit(SC_EVENT_MODE);
+        fw.set_gesture_config(true);
+        let drift = Drift { zone: 0, every_ns: 1000 * MS, touch_ns: 100 * MS };
+        let now = fw.now;
+        fw.dev().set_drift(now, Some(drift));
+        // Asleep: no window until the pad's first touch, a second later, which raises one
+        fw.delay_ms(900);
+        assert!(!fw.rdy_low());
+        let counts = fw.read(0x13, 4).unwrap();
+        let (count, lta) = (u16::from_le_bytes([counts[0], counts[1]]), u16::from_le_bytes([counts[2], counts[3]]));
+        assert_eq!(count, lta - lta * 11 / 100, "CH0 drifted 11% below its LTA");
+        fw.delay_ms(110);
+        assert!(fw.rdy_low(), "the phantom touch raised an event");
+        assert_eq!(fw.status()[1] & 0b11, 0b11, "CH0 touch");
+        fw.delay_ms(200);
+        assert_eq!(fw.status()[1] & 0b11, 0, "released after touch_ns");
+        let windows = fw.dev().stats.windows_opened;
+        fw.delay_ms(2000);
+        assert!(fw.dev().stats.windows_opened > windows, "taps again every second");
+
+        // Setting the same drift again doesn't restart it; a full init (SW reset) ends it
+        fw.full_init();
+        let now = fw.now;
+        fw.dev().set_drift(now, Some(drift));
+        assert!(!fw.dev().drifting());
+        let windows = fw.dev().stats.windows_opened;
+        fw.delay_ms(3000);
+        assert_eq!(fw.dev().stats.windows_opened, windows, "no more touches");
+        let counts = fw.read(0x13, 4).unwrap();
+        assert_eq!(counts[0..2], counts[2..4], "CH0 back on its LTA");
+
+        // Set again with other values, it drifts again; a re-ATI ends it too
+        let now = fw.now;
+        fw.dev().set_drift(now, Some(Drift { every_ns: 500 * MS, ..drift }));
+        assert!(fw.dev().drifting());
+        fw.set_sysctl_bit(SC_RE_ATI);
+        assert!(!fw.dev().drifting());
     }
 
     #[test]

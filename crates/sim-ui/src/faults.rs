@@ -2,7 +2,7 @@
 //! (`Command::SetFaults`, `Command::SetWifiAvailable`); the control API has the full set.
 
 use egui::Ui;
-use sim_api::{BoardInfo, Command, CutPoint, DnsFault, Faults, FlashOp, PowerLoss};
+use sim_api::{BoardInfo, Command, CutPoint, DnsFault, Faults, FlashOp, PowerLoss, TouchBarDrift, TouchBarFault};
 
 use crate::{Pending, SimApp, section};
 
@@ -10,6 +10,8 @@ use crate::{Pending, SimApp, section};
 const FUEL_GAUGE: u8 = 0x55;
 /// BMA530 accelerometer (TRMNL X).
 const ACCELEROMETER: u8 = 0x18;
+/// IQS323 touch controller (TRMNL X touch bar).
+const TOUCH_BAR: u8 = 0x44;
 
 impl SimApp {
     /// Whether any fault is on, including ones only the control API sets (the tab is starred).
@@ -33,6 +35,9 @@ impl SimApp {
             if board.has_fuel_gauge {
                 section(ui, "Fuel gauge");
                 absent_chip(ui, &mut f, FUEL_GAUGE, "The BQ27427 NACKs every I2C transfer");
+            }
+            if board.has_touchbar {
+                touch_bar(ui, &mut f);
             }
             if board.has_accelerometer {
                 section(ui, "Accelerometer");
@@ -129,6 +134,50 @@ fn panel(ui: &mut Ui, f: &mut Faults, board: &BoardInfo) {
         ("BUSY stuck", "The panel controller holds BUSY low forever")
     };
     ui.checkbox(&mut f.panel_busy_stuck, label).on_hover_text(hover);
+}
+
+/// The X's IQS323: gone, misbehaving, or with a pad that taps itself.
+fn touch_bar(ui: &mut Ui, f: &mut Faults) {
+    section(ui, "Touch bar");
+    absent_chip(ui, f, TOUCH_BAR, "The IQS323 NACKs every I2C transfer");
+    ui.horizontal(|ui| {
+        ui.label("Controller");
+        let label = |t: Option<TouchBarFault>| match t {
+            None => "OK",
+            Some(TouchBarFault::Reset) => "Resets",
+            Some(TouchBarFault::Lockup) => "Locks up",
+            Some(TouchBarFault::AtiError) => "ATI error",
+        };
+        egui::ComboBox::from_id_salt("touch_bar").selected_text(label(f.touch_bar)).show_ui(ui, |ui| {
+            for (t, hover) in [
+                (None, "Works"),
+                (Some(TouchBarFault::Reset), "Resets on its own, as after a brown-out (each time faults change)"),
+                (Some(TouchBarFault::Lockup), "Its I2C interface locks up: 0xFE no longer reads 0xEE"),
+                (Some(TouchBarFault::AtiError), "Auto-tuning fails: ATI_ERROR until the next re-ATI"),
+            ] {
+                ui.selectable_value(&mut f.touch_bar, t, label(t)).on_hover_text(hover);
+            }
+        });
+    });
+    ui.horizontal(|ui| {
+        ui.label("Taps itself");
+        const PADS: [&str; 3] = ["Left", "Center", "Right"];
+        let selected = match f.touch_bar_drift {
+            None => "Off".to_string(),
+            Some(d) if d.every_ms == 500 => format!("{}, every 0.5 s", PADS[d.zone as usize]),
+            Some(d) => format!("{}, every {} ms", PADS[d.zone as usize], d.every_ms),
+        };
+        egui::ComboBox::from_id_salt("touch_bar_drift").selected_text(selected).show_ui(ui, |ui| {
+            ui.selectable_value(&mut f.touch_bar_drift, None, "Off");
+            for (zone, pad) in PADS.iter().enumerate() {
+                let drift = TouchBarDrift { zone: zone as u8, every_ms: 500, touch_ms: 100 };
+                ui.selectable_value(&mut f.touch_bar_drift, Some(drift), format!("{pad}, every 0.5 s")).on_hover_text(
+                    "The pad drifts off its baseline and taps itself until the IQS323 is reset or re-tuned \
+                     (the firmware's full init); to bring it back, choose Off, then the pad again",
+                );
+            }
+        });
+    });
 }
 
 /// An "Absent" checkbox for the I2C chip at `addr` (`Faults::i2c_absent`).

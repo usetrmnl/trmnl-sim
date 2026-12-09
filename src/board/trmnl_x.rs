@@ -12,7 +12,7 @@ use super::Board;
 use crate::devices::esp_at_modem::{EspAtModem, ModemAp, ModemConfig};
 use crate::devices::i2c::bma530::Bma530;
 use crate::devices::i2c::bq27427::Bq27427;
-use crate::devices::i2c::iqs323::Iqs323;
+use crate::devices::i2c::iqs323::{Drift, Iqs323};
 use crate::devices::i2c::tca9535::{Tca9535, pins};
 use crate::devices::i2c::tps65185::Tps65185;
 use crate::devices::i2c::{BitBangI2cSlave, I2cBus};
@@ -364,6 +364,14 @@ impl Board for TrmnlX {
             Some(sim_api::TouchBarFault::AtiError) => iqs.inject_ati_error(now),
             _ => {}
         }
+        iqs.set_drift(
+            now,
+            faults.touch_bar_drift.map(|d| Drift {
+                zone: d.zone as usize,
+                every_ns: d.every_ms as u64 * 1_000_000,
+                touch_ns: d.touch_ms as u64 * 1_000_000,
+            }),
+        );
         if faults.gauge_reset
             && let Some(bq) = self.i2c.device_mut::<Bq27427>()
         {

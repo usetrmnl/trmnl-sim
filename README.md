@@ -147,6 +147,7 @@ faults:
 | Chip temperature | `{"chip_temp_c": 60}` | the on-chip sensor reads this instead of 25 °C |
 | Fuel gauge | `{"gauge_reset": true}` | X, Frame: the BQ27427 has a power-on reset (once) |
 | Touch bar | `{"touch_bar": "reset"}` | X: the IQS323 resets (once); `"lockup"`, `"ati_error"` |
+| Touch bar drift | `{"touch_bar_drift": {"zone": 0, "every_ms": 3000, "touch_ms": 100}}` | X: a pad (0 left, 1 middle, 2 right) drifts 11% below its baseline and taps itself every `every_ms`, asleep or awake, until the IQS323 is reset or re-tuned (the firmware's full init); it comes back only when set again with other values |
 | SD card write-protected | `{"sd_write_protected": true}` | Frame: the card refuses every write (data response 0x0D, WP_VIOLATION in CMD13) |
 | SD card unresponsive | `{"sd_unresponsive": true}` | Frame: the card never drives MISO, as if the slot were empty |
 

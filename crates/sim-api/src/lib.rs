@@ -398,6 +398,9 @@ pub struct Faults {
     pub modem_flash_fail_after: Option<u64>,
     /// The TRMNL X touch controller (IQS323) misbehaves.
     pub touch_bar: Option<TouchBarFault>,
+    /// A TRMNL X touch bar pad drifts off its baseline and taps itself, until the IQS323 is
+    /// reset or re-tuned (as the firmware's full init does).
+    pub touch_bar_drift: Option<TouchBarDrift>,
     /// The TRMNL X fuel gauge (BQ27427) has a power-on reset, once, when the fault is set
     /// (as when the battery is disconnected): its data memory is back to factory defaults
     /// and it reports ITPOR.
@@ -421,6 +424,18 @@ pub enum TouchBarFault {
     Lockup,
     /// Auto-tuning (ATI) fails: SYSTEM_STATUS reports ATI_ERROR until the next re-ATI.
     AtiError,
+}
+
+/// A drifting touch bar pad (`Faults::touch_bar_drift`): once set, the pad reads below its
+/// long-term average and reports a touch of `touch_ms` every `every_ms`, the first `every_ms`
+/// after the fault is set. A reset or re-ATI recalibrates it away; it comes back only when the
+/// fault is set again with other values, or cleared and set again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TouchBarDrift {
+    /// 0 = left (CH0), 1 = middle (CH1), 2 = right (CH2).
+    pub zone: u8,
+    pub every_ms: u32,
+    pub touch_ms: u32,
 }
 
 impl TouchBarFault {
@@ -503,6 +518,9 @@ impl Faults {
         }
         if let Some(t) = self.touch_bar {
             v.push(format!("touch bar {}", t.name()));
+        }
+        if let Some(d) = self.touch_bar_drift {
+            v.push(format!("touch bar pad {} taps itself every {} ms", d.zone, d.every_ms));
         }
         if self.modem_unresponsive {
             v.push("modem unresponsive".into());

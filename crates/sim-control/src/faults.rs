@@ -14,6 +14,7 @@
 //!  "modem_fw_version": "0.9.0",
 //!  "modem_flash_fail_after": 1048576,
 //!  "touch_bar": "reset" | "lockup" | "ati_error",
+//!  "touch_bar_drift": {"zone": 0, "every_ms": 3000, "touch_ms": 100},
 //!  "gauge_reset": true,
 //!  "chip_temp_c": 60}
 //! ```
@@ -22,7 +23,9 @@
 //! value, `null` resets one (inside `net` too). Unknown keys are errors.
 
 use serde_json::{Map, Value, json};
-use sim_api::{CutPoint, DnsFault, Faults, FlashOp, NetFaults, PartitionInfo, PowerLoss, TcpCut, TouchBarFault};
+use sim_api::{
+    CutPoint, DnsFault, Faults, FlashOp, NetFaults, PartitionInfo, PowerLoss, TcpCut, TouchBarDrift, TouchBarFault,
+};
 
 /// Parse a `--faults` argument (a JSON object, as for `POST /faults`).
 pub fn parse_faults(s: &str) -> Result<Faults, String> {
@@ -79,6 +82,7 @@ pub fn merge_faults(base: &Faults, v: &Value) -> Result<Faults, String> {
                     _ => return Err("touch_bar: a string".into()),
                 }
             }
+            "touch_bar_drift" => f.touch_bar_drift = if v.is_null() { None } else { Some(touch_bar_drift(v)?) },
             "gauge_reset" => f.gauge_reset = flag(v, k)?,
             "sd_write_protected" => f.sd_write_protected = flag(v, k)?,
             "sd_unresponsive" => f.sd_unresponsive = flag(v, k)?,
@@ -157,6 +161,22 @@ fn power_loss(v: &Value) -> Result<PowerLoss, String> {
     Ok(p)
 }
 
+fn touch_bar_drift(v: &Value) -> Result<TouchBarDrift, String> {
+    let mut d = TouchBarDrift { zone: 0, every_ms: 0, touch_ms: 100 };
+    for (k, v) in object(v, "touch_bar_drift")? {
+        match k.as_str() {
+            "zone" => d.zone = u8::try_from(uint(v, k)?).ok().filter(|&z| z < 3).ok_or("zone: 0, 1 or 2")?,
+            "every_ms" => d.every_ms = u32::try_from(uint(v, k)?).map_err(|_| "every_ms: too large")?,
+            "touch_ms" => d.touch_ms = u32::try_from(uint(v, k)?).map_err(|_| "touch_ms: too large")?,
+            _ => return Err(format!("unknown touch_bar_drift field {k:?}")),
+        }
+    }
+    if d.touch_ms == 0 || d.every_ms <= d.touch_ms {
+        return Err("touch_bar_drift: every_ms longer than touch_ms (default 100), touch_ms above 0".into());
+    }
+    Ok(d)
+}
+
 fn i2c_addrs(v: &Value) -> Result<Vec<u8>, String> {
     let list = v.as_array().ok_or("i2c_absent: a list of 7-bit addresses")?;
     list.iter()
@@ -213,6 +233,7 @@ pub fn faults_json(f: &Faults) -> Value {
         "modem_fw_version": f.modem_fw_version,
         "modem_flash_fail_after": f.modem_flash_fail_after,
         "touch_bar": f.touch_bar.map(|t| t.name()),
+        "touch_bar_drift": f.touch_bar_drift.map(|d| json!({"zone": d.zone, "every_ms": d.every_ms, "touch_ms": d.touch_ms})),
         "gauge_reset": f.gauge_reset,
         "chip_temp_c": f.chip_temp_c,
         "sd_write_protected": f.sd_write_protected,

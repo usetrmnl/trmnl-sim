@@ -258,6 +258,7 @@ pub static ENDPOINTS: &[Endpoint] = &[
             body("modem_fw_version", Ty::String, "firmware version the TRMNL X's modem reports (AT+FWVER?) whatever was flashed").nullable(),
             body("modem_flash_fail_after", Ty::Integer, "flashing the TRMNL X's modem fails after this many bytes").nullable(),
             body("touch_bar", Ty::Enum(&["reset", "lockup", "ati_error"]), "touch bar controller fault").nullable(),
+            body("touch_bar_drift", Ty::Object, "{\"zone\": 0|1|2, \"every_ms\", \"touch_ms\" (default 100)}: a TRMNL X touch bar pad drifts and taps itself every every_ms until the IQS323 is reset or re-tuned").nullable(),
             body("gauge_reset", Ty::Boolean, "the fuel gauge lost its state").nullable(),
             body("chip_temp_c", Ty::Number, "chip temperature sensor reading (°C)").nullable(),
             body("sd_write_protected", Ty::Boolean, "the SD card refuses writes (write error, WP violation in its status)").nullable(),
