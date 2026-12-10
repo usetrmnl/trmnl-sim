@@ -17,7 +17,8 @@
 //!  "touch_bar": "reset" | "lockup" | "ati_error",
 //!  "touch_bar_drift": {"zone": 0, "every_ms": 3000, "touch_ms": 100},
 //!  "gauge_reset": true,
-//!  "chip_temp_c": 60}
+//!  "chip_temp_c": 60,
+//!  "usb_host_absent": true}
 //! ```
 //!
 //! A POSTed object is merged into the current faults: keys that are left out keep their
@@ -93,6 +94,7 @@ pub fn merge_faults(base: &Faults, v: &Value) -> Result<Faults, String> {
             "gauge_reset" => f.gauge_reset = flag(v, k)?,
             "sd_write_protected" => f.sd_write_protected = flag(v, k)?,
             "sd_unresponsive" => f.sd_unresponsive = flag(v, k)?,
+            "usb_host_absent" => f.usb_host_absent = flag(v, k)?,
             "chip_temp_c" => {
                 f.chip_temp_c = match v {
                     Value::Null => None,
@@ -246,6 +248,7 @@ pub fn faults_json(f: &Faults) -> Value {
         "chip_temp_c": f.chip_temp_c,
         "sd_write_protected": f.sd_write_protected,
         "sd_unresponsive": f.sd_unresponsive,
+        "usb_host_absent": f.usb_host_absent,
     })
 }
 

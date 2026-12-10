@@ -266,6 +266,7 @@ pub static ENDPOINTS: &[Endpoint] = &[
             body("chip_temp_c", Ty::Number, "chip temperature sensor reading (°C)").nullable(),
             body("sd_write_protected", Ty::Boolean, "the SD card refuses writes (write error, WP violation in its status)").nullable(),
             body("sd_unresponsive", Ty::Boolean, "the SD card stops answering (MISO stays high)").nullable(),
+            body("usb_host_absent", Ty::Boolean, "no USB host on the ESP32-S3's USB serial/JTAG port (battery or charger-only dock)").nullable(),
         ]),
     ep(Method::Delete, "/faults", "faults_clear", "Clear all injected faults."),
     ep(Method::Get, "/sdcard", "sdcard", "The microSD card slot (TRMNL Frame): whether a card is in, its size, blocks the firmware read and wrote, and its files (read from its FAT file system like a card reader would).") ,

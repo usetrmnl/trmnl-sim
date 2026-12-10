@@ -1203,6 +1203,7 @@ impl Machine for Esp32s3 {
 
     fn set_faults(&mut self, faults: &sim_api::Faults) -> Result<(), String> {
         self.bus.p.chip_temp_c = faults.chip_temp_c.unwrap_or(25.0);
+        self.bus.p.usb_host_absent = faults.usb_host_absent;
         if let Some(e) = self.bus.p.usb_otg.as_mut().and_then(|u| u.device_mut()).and_then(|d| d.ethernet()) {
             e.set_net_faults(crate::faults::net_faults(&faults.net));
         }

@@ -146,6 +146,7 @@ faults:
 | Modem firmware version | `{"modem_fw_version": "0.9.0"}` | X: `AT+FWVER?` reports this whatever image is flashed |
 | Modem flash failure | `{"modem_flash_fail_after": 1048576}` | X: flashing the modem fails after this many bytes, leaving it half written (it no longer boots) |
 | Chip temperature | `{"chip_temp_c": 60}` | the on-chip sensor reads this instead of 25 °C |
+| No USB host | `{"usb_host_absent": true}` | ESP32-S3 (X): the USB serial/JTAG port sees no start-of-frame, as on battery or a charger-only dock; the firmware reads it as unplugged, and HWCDC drops its own console output |
 | Fuel gauge | `{"gauge_reset": true}` | X, Frame: the BQ27427 has a power-on reset (once) |
 | Touch bar | `{"touch_bar": "reset"}` | X: the IQS323 resets (once); `"lockup"`, `"ati_error"` |
 | Touch bar drift | `{"touch_bar_drift": {"zone": 0, "every_ms": 3000, "touch_ms": 100}}` | X: a pad (0 left, 1 middle, 2 right) drifts 11% below its baseline and taps itself every `every_ms`, asleep or awake, until the IQS323 is reset or re-tuned (the firmware's full init); it comes back only when set again with other values |

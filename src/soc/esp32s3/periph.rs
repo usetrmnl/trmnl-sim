@@ -166,6 +166,8 @@ pub struct Periph {
     console: Console,
     usb_raw: u32,
     usb_last_sof: u64,
+    /// No USB host: no start-of-frame (a fault, so a chip reset keeps it).
+    pub usb_host_absent: bool,
     /// Bytes the USB host sent to the console (EP1 OUT), not yet read by the firmware.
     usb_rx: VecDeque<u8>,
     pub lcd_raw: u32,
@@ -209,6 +211,7 @@ impl Periph {
             console: Console::default(),
             usb_raw: 0,
             usb_last_sof: 0,
+            usb_host_absent: false,
             usb_rx: VecDeque::new(),
             lcd_raw: 0,
             usb_otg: Some(Box::default()),
@@ -759,7 +762,7 @@ impl S3Bus {
     /// only sends console output while it sees SOF interrupts.
     pub fn usb_sof(&mut self, now: u64) {
         let frame = now / 1_000_000;
-        if frame != self.p.usb_last_sof {
+        if frame != self.p.usb_last_sof && !self.p.usb_host_absent {
             self.p.usb_last_sof = frame;
             self.p.usb_raw |= 1 << 1;
             self.irq_dirty = true;
@@ -773,10 +776,12 @@ impl S3Bus {
     }
 
     fn usb_raw(&self) -> u32 {
-        // SERIAL_IN_EMPTY (bit 3): the IN FIFO is always drained immediately.
+        // SERIAL_IN_EMPTY (bit 3): a host drains the IN FIFO at once; with none it never does
+        // (HWCDC's ISR leaves the interrupt on when unplugged, so a stuck bit would storm).
         // SERIAL_OUT_RECV_PKT (bit 2) while host bytes wait: HWCDC's ISR clears it, then reads
         // at most 64 (HWCDC.cpp hw_cdc_isr_handler), so a longer input raises it again.
-        self.p.usb_raw | 1 << 3 | (!self.p.usb_rx.is_empty() as u32) << 2
+        let in_empty = !self.p.usb_host_absent as u32;
+        self.p.usb_raw | in_empty << 3 | (!self.p.usb_rx.is_empty() as u32) << 2
     }
 
     // ---- USB OTG (host) ------------------------------------------------------------------------
@@ -1281,5 +1286,20 @@ mod tests {
         bus.refresh_sources();
         assert_eq!(bus.periph_read(USB_JTAG + 0x08) & 1 << 2, 0);
         assert_eq!(bus.p.intc.sources & 1 << src::USB_DEVICE, 0);
+    }
+
+    #[test]
+    fn usb_sof_and_in_empty_stop_while_no_host_is_attached() {
+        let mut bus = S3Bus::new(
+            vec![0; super::super::bus::ROM_SIZE].into(),
+            crate::devices::spi_flash::SpiFlash::new(vec![0; 0x1_0000], None),
+            Box::new(super::super::NullBoard),
+        );
+        bus.p.usb_host_absent = true;
+        bus.usb_sof(5_000_000);
+        assert_eq!(bus.periph_read(USB_JTAG + 0x08) & (1 << 1 | 1 << 3), 0);
+        bus.p.usb_host_absent = false;
+        bus.usb_sof(6_000_000);
+        assert_eq!(bus.periph_read(USB_JTAG + 0x08) & (1 << 1 | 1 << 3), 1 << 1 | 1 << 3);
     }
 }

@@ -415,6 +415,9 @@ pub struct Faults {
     pub sd_write_protected: bool,
     /// The SD card stops answering: MISO stays high, as with a dead card.
     pub sd_unresponsive: bool,
+    /// No USB host on the ESP32-S3's USB serial/JTAG port (a battery or a charger-only dock):
+    /// it sees no start-of-frame, so the firmware reads the port as unplugged.
+    pub usb_host_absent: bool,
 }
 
 /// How the IQS323 misbehaves (`Faults::touch_bar`).
@@ -542,6 +545,9 @@ impl Faults {
         }
         if self.sd_unresponsive {
             v.push("SD card unresponsive".into());
+        }
+        if self.usb_host_absent {
+            v.push("no USB host".into());
         }
         if v.is_empty() { "none".into() } else { v.join(", ") }
     }
