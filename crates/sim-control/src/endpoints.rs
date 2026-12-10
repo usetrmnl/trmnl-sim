@@ -253,6 +253,7 @@ pub static ENDPOINTS: &[Endpoint] = &[
             body("power_loss", Ty::Object, "{\"op\": \"any\"|\"program\"|\"erase\", \"partition\", \"range\": [start, end], \"nth\", \"cut\": \"before\"|\"torn\"|\"after\"}").nullable(),
             body("i2c_absent", Ty::Array, "I2C addresses that don't answer, e.g. [85, \"0x55\"]").nullable(),
             body("panel_busy_stuck", Ty::Boolean, "the panel's BUSY line never releases").nullable(),
+            body("panel_power_good_delay_ms", Ty::Integer, "the TRMNL X's PMIC reports power good this many ms after each power-up").nullable(),
             body("modem_unresponsive", Ty::Boolean, "the TRMNL X's ESP-AT modem doesn't answer").nullable(),
             body("modem_at_errors", Ty::Strings, "AT command prefixes the modem answers with ERROR").nullable(),
             body("modem_fw_version", Ty::String, "firmware version the TRMNL X's modem reports (AT+FWVER?) whatever was flashed").nullable(),

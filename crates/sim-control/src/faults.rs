@@ -9,6 +9,7 @@
 //!                 "range": [36864, "0xe000"], "nth": 1, "cut": "before" | "torn" | "after"},
 //!  "i2c_absent": [85, "0x55"],
 //!  "panel_busy_stuck": true,
+//!  "panel_power_good_delay_ms": 50000,
 //!  "modem_unresponsive": true,
 //!  "modem_at_errors": ["AT+CWMODE", "AT+HTTPCHEAD"],
 //!  "modem_fw_version": "0.9.0",
@@ -49,6 +50,12 @@ pub fn merge_faults(base: &Faults, v: &Value) -> Result<Faults, String> {
             "power_loss" => f.power_loss = if v.is_null() { None } else { Some(power_loss(v)?) },
             "i2c_absent" => f.i2c_absent = if v.is_null() { Vec::new() } else { i2c_addrs(v)? },
             "panel_busy_stuck" => f.panel_busy_stuck = flag(v, k)?,
+            "panel_power_good_delay_ms" => {
+                f.panel_power_good_delay_ms = match v {
+                    Value::Null => None,
+                    _ => Some(v.as_u64().ok_or("panel_power_good_delay_ms: a number of milliseconds")?),
+                }
+            }
             "modem_unresponsive" => f.modem_unresponsive = flag(v, k)?,
             "modem_at_errors" => {
                 f.modem_at_errors = match v {
@@ -228,6 +235,7 @@ pub fn faults_json(f: &Faults) -> Value {
         })),
         "i2c_absent": f.i2c_absent,
         "panel_busy_stuck": f.panel_busy_stuck,
+        "panel_power_good_delay_ms": f.panel_power_good_delay_ms,
         "modem_unresponsive": f.modem_unresponsive,
         "modem_at_errors": f.modem_at_errors,
         "modem_fw_version": f.modem_fw_version,

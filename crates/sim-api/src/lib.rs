@@ -385,6 +385,9 @@ pub struct Faults {
     /// The display never finishes: UC8179 BUSY held low (OG/BWRY); on the TRMNL X, whose
     /// parallel panel has no BUSY line, the PMIC never reports power good.
     pub panel_busy_stuck: bool,
+    /// The TRMNL X PMIC reports power good this long after each power-up instead of ~1 ms
+    /// (a slow board that still works).
+    pub panel_power_good_delay_ms: Option<u64>,
     /// The TRMNL X modem stops answering AT commands (input is ignored; the ROM loader
     /// still works).
     pub modem_unresponsive: bool,
@@ -506,6 +509,9 @@ impl Faults {
         }
         if self.panel_busy_stuck {
             v.push("panel busy stuck".into());
+        }
+        if let Some(ms) = self.panel_power_good_delay_ms {
+            v.push(format!("panel power good after {ms} ms"));
         }
         if !self.modem_at_errors.is_empty() {
             v.push(format!("modem ERROR for {}", self.modem_at_errors.join(", ")));
