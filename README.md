@@ -140,6 +140,7 @@ faults:
 | Power loss | `{"power_loss": {"partition": "nvs", "op": "program", "nth": 3, "cut": "torn"}}` | one-shot power cut at the `nth` flash `op` (`any`, `program`, `erase`) in a partition or `range`; `cut`: `before`, `torn` (half written) or `after` |
 | I2C device absent | `{"i2c_absent": [85]}` | NACKs everything (X: `0x55` gauge, `0x44` touch bar, `0x20` expander, `0x68` PMIC, `0x18` accelerometer; Frame: `0x20`/`0x21` expanders, `0x48` PMIC, `0x55` gauge) |
 | Panel stuck | `{"panel_busy_stuck": true}` | OG/BWRY/Frame: BUSY held; X: the PMIC never reports power good, on its PWR_GOOD pin or in its register |
+| Slow panel power | `{"panel_power_good_delay_ms": 50000}` | X: the PMIC reports power good this long after each power-up instead of ~1 ms (a slow board that still draws) |
 | Modem unresponsive | `{"modem_unresponsive": true}` | X: the modem ignores AT commands |
 | Modem AT errors | `{"modem_at_errors": ["AT+CWMODE"]}` | X: ERROR for AT commands starting with these |
 | Modem firmware version | `{"modem_fw_version": "0.9.0"}` | X: `AT+FWVER?` reports this whatever image is flashed |

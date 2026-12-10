@@ -348,10 +348,13 @@ impl Board for TrmnlX {
 
     fn set_faults(&mut self, faults: &sim_api::Faults) {
         self.i2c.absent = faults.i2c_absent.clone();
+        let pg_delay_ns = faults.panel_power_good_delay_ms.map_or(1_000_000, |ms| ms * 1_000_000);
         if let Some(tps) = self.i2c.device_mut::<Tps65185>() {
             tps.rail_fault = faults.panel_busy_stuck;
+            tps.pg_delay_ns = pg_delay_ns;
         }
         self.tca().pwr_good_fault = faults.panel_busy_stuck;
+        self.tca().pwr_good_delay_ns = pg_delay_ns;
         self.modem.set_unresponsive(faults.modem_unresponsive);
         self.modem.set_at_errors(&faults.modem_at_errors);
         self.modem.set_fw_version_fault(faults.modem_fw_version.clone());
