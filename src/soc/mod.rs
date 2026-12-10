@@ -89,6 +89,10 @@ pub trait Machine: Send {
     fn set_ethernet(&mut self, _adapter: sim_api::EthernetAdapter) -> Result<(), String> {
         Err("this chip has no USB host port".into())
     }
+    /// A USB host types into the serial console (chips whose console is USB serial/JTAG).
+    fn serial_input(&mut self, _bytes: &[u8]) -> Result<(), String> {
+        Err("this chip has no USB serial console input".into())
+    }
     /// The USB Ethernet adapter's state (None: the chip has no USB host port).
     fn ethernet(&self) -> Option<sim_api::EthernetStatus> {
         None

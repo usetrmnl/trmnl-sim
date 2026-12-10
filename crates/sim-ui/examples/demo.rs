@@ -237,6 +237,7 @@ impl Fake {
             | Command::SetWifiNetworks(_)
             | Command::SetPortalClient(_)
             | Command::SetEthernet(_)
+            | Command::SerialInput(_)
             | Command::ExtraButton { .. } => {}
             Command::PressRepeat { ms: dur, .. } => {
                 self.press_until = Some(self.t + ms(dur));

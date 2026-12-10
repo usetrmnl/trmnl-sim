@@ -784,6 +784,8 @@ pub enum Command {
     SetPose(Pose),
     /// Plug a USB Ethernet adapter in or out of the ESP32-S3's USB port, or change its link.
     SetEthernet(EthernetAdapter),
+    /// Bytes a USB host sends to the serial console (ESP32-S3 USB serial/JTAG).
+    SerialInput(Vec<u8>),
     /// Show the black/white flashes of a (4-color) panel refresh (true, the default), or
     /// keep the old image until the new one appears (false). Refresh timing is unchanged.
     SetRefreshFlashing(bool),

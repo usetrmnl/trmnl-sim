@@ -177,6 +177,8 @@ pub static ENDPOINTS: &[Endpoint] = &[
     ep(Method::Post, "/reset", "reset", "Reset the chip (as the reset line does)."),
     ep(Method::Post, "/power-cycle", "power_cycle", "Remove and restore power."),
     ep(Method::Post, "/wake", "wake", "Wake the device from deep or light sleep now."),
+    ep(Method::Post, "/serial", "serial_write", "ESP32-S3 boards (the TRMNL X): a USB host sends the body's bytes to the serial console (Serial in the firmware).")
+        .raw_body("the bytes to send, e.g. \"panel_check\\n\""),
     ep(Method::Post, "/wifi", "wifi", "Change the WiFi environment: networks in or out of range, the access points, whether a captive portal client is attached. Give at least one.")
         .params(&[
             body("available", Ty::Boolean, "networks in range"),

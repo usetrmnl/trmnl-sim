@@ -1227,6 +1227,11 @@ impl Machine for Esp32s3 {
         Ok(())
     }
 
+    fn serial_input(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.bus.usb_serial_input(bytes);
+        Ok(())
+    }
+
     fn ethernet(&self) -> Option<sim_api::EthernetStatus> {
         let usb = self.bus.p.usb_otg.as_ref()?;
         let Some(e) = usb.device().and_then(|d| d.ethernet_ref()) else {

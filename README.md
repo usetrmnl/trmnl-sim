@@ -519,6 +519,7 @@ build; restoring onto another build, or saving mid-refresh, is refused.
 | `POST /turbo {"on": bool}`, `/pause {"on": bool}` | |
 | `POST /debug` | dump CPU state, backtrace, FreeRTOS task and board diagnostics to the console |
 | `GET /console?since=N` | serial lines with absolute indices |
+| `POST /serial` | raw body: bytes typed into the ESP32-S3's USB serial console, read by the firmware's `Serial` |
 | `POST /wait {...}` | block on conditions (console, state, refreshes, WiFi, portal, `sim_time_s`: virtual time has got there), `timeout_s`, `settle_ms`; 408 on timeout, 409 if the CPU halted |
 | `GET /screenshot[?x=&y=&w=&h=]` | grayscale PNG (0 = ink); RGB on color panels. `?frame=black`, `white`, `oak` or `walnut` gives the whole screen inside the device frame, as RGBA |
 | `POST /screenshot/compare?tolerance=&max_ratio=[&x=&y=&w=&h=]` | PNG body in; `{"match", "diff_pixels", "diff_ratio"}` |

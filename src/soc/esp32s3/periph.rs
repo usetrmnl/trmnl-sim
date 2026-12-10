@@ -166,6 +166,8 @@ pub struct Periph {
     console: Console,
     usb_raw: u32,
     usb_last_sof: u64,
+    /// Bytes the USB host sent to the console (EP1 OUT), not yet read by the firmware.
+    usb_rx: VecDeque<u8>,
     pub lcd_raw: u32,
     /// The USB OTG controller in host mode, with whatever is plugged into the port. Taken out
     /// while it does DMA (see `S3Bus::with_usb`).
@@ -207,6 +209,7 @@ impl Periph {
             console: Console::default(),
             usb_raw: 0,
             usb_last_sof: 0,
+            usb_rx: VecDeque::new(),
             lcd_raw: 0,
             usb_otg: Some(Box::default()),
             reset_request: None,
@@ -262,6 +265,7 @@ impl Periph {
         self.gpio_oe = 0;
         self.gpio_status = 0;
         self.usb_raw = 0;
+        self.usb_rx.clear();
         self.lcd_raw = 0;
         if let Some(u) = self.usb_otg.as_mut() {
             u.chip_reset();
@@ -410,7 +414,13 @@ impl S3Bus {
             0x6000_E040 => stored | 1 << 24,
 
             // ---- USB serial/JTAG: the console ----
-            _ if a == USB_JTAG + 0x04 => stored & !1 | 1 << 1, // IN endpoint always has room
+            _ if a == USB_JTAG => {
+                let byte = self.p.usb_rx.pop_front().unwrap_or(0);
+                self.irq_dirty |= self.p.usb_rx.is_empty(); // drops SERIAL_OUT_RECV_PKT
+                byte as u32
+            }
+            // IN endpoint always has room (bit 1); OUT data available (bit 2)
+            _ if a == USB_JTAG + 0x04 => stored & !0b111 | 1 << 1 | (!self.p.usb_rx.is_empty() as u32) << 2,
             _ if a == USB_JTAG + 0x08 => self.usb_raw(),
             _ if a == USB_JTAG + 0x0C => self.usb_raw() & self.p.store_get(USB_JTAG + 0x10),
             _ if a == USB_JTAG + 0x24 => ((now / 1_000_000) & 0x7ff) as u32, // SOF frame number (1 kHz)
@@ -756,9 +766,17 @@ impl S3Bus {
         }
     }
 
+    /// The USB host sends bytes to the console (EP1 OUT).
+    pub fn usb_serial_input(&mut self, bytes: &[u8]) {
+        self.p.usb_rx.extend(bytes);
+        self.irq_dirty = true;
+    }
+
     fn usb_raw(&self) -> u32 {
         // SERIAL_IN_EMPTY (bit 3): the IN FIFO is always drained immediately.
-        self.p.usb_raw | 1 << 3
+        // SERIAL_OUT_RECV_PKT (bit 2) while host bytes wait: HWCDC's ISR clears it, then reads
+        // at most 64 (HWCDC.cpp hw_cdc_isr_handler), so a longer input raises it again.
+        self.p.usb_raw | 1 << 3 | (!self.p.usb_rx.is_empty() as u32) << 2
     }
 
     // ---- USB OTG (host) ------------------------------------------------------------------------
@@ -1235,5 +1253,33 @@ impl S3Bus {
             w[..chunk.len()].copy_from_slice(chunk);
             self.p.store_set(SPI1 + 0x58 + 4 * i as u32, u32::from_le_bytes(w));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usb_serial_input_reaches_the_firmware_through_ep1() {
+        let mut bus = S3Bus::new(
+            vec![0; super::super::bus::ROM_SIZE].into(),
+            crate::devices::spi_flash::SpiFlash::new(vec![0; 0x1_0000], None),
+            Box::new(super::super::NullBoard),
+        );
+        bus.periph_write(USB_JTAG + 0x10, 1 << 2); // INT_ENA: SERIAL_OUT_RECV_PKT
+        bus.usb_serial_input(b"ok");
+        bus.refresh_sources();
+        assert_eq!(bus.periph_read(USB_JTAG + 0x0C) & 1 << 2, 1 << 2);
+        assert_ne!(bus.p.intc.sources & 1 << src::USB_DEVICE, 0);
+
+        let mut got = Vec::new();
+        while bus.periph_read(USB_JTAG + 0x04) & 1 << 2 != 0 {
+            got.push(bus.periph_read(USB_JTAG) as u8);
+        }
+        assert_eq!(got, b"ok");
+        bus.refresh_sources();
+        assert_eq!(bus.periph_read(USB_JTAG + 0x08) & 1 << 2, 0);
+        assert_eq!(bus.p.intc.sources & 1 << src::USB_DEVICE, 0);
     }
 }

@@ -486,6 +486,11 @@ pub fn run(mut m: Box<dyn Machine>, ports: SimPorts, mut opts: RunnerOptions) ->
                     }
                     ports.status.lock().ethernet = m.ethernet();
                 }
+                Command::SerialInput(bytes) => {
+                    if let Err(e) = m.serial_input(&bytes) {
+                        ports.console.lock().push_sim(&format!("serial input: {e}"));
+                    }
+                }
                 Command::SetRefreshFlashing(on) => {
                     m.board().set_refresh_flashing(on);
                     ports.console.lock().push_sim(if on { "refresh flashing on" } else { "refresh flashing off" });

@@ -17,6 +17,7 @@
 //! | POST   | `/reset`               |                                                | |
 //! | POST   | `/power-cycle`         |                                                | |
 //! | POST   | `/wake`                |                                                | |
+//! | POST   | `/serial`              | raw bytes for the USB serial console (ESP32-S3) | |
 //! | POST   | `/wifi`                | `{"available": false}`, `{"networks": [...]}` (see [`wifi`]) | |
 //! | POST   | `/battery`             | `{"mv": 3300}`                                 | |
 //! | POST   | `/turbo`               | `{"on": true}`                                 | |
@@ -289,6 +290,10 @@ fn route(h: &SimHandle, method: &Method, path: &str, q: &[(String, String)], bod
         }
         (Method::Post, "/wake") => {
             h.send(Command::WakeFromSleep);
+            ok()
+        }
+        (Method::Post, "/serial") => {
+            h.send(Command::SerialInput(body.to_vec()));
             ok()
         }
         (Method::Post, "/wifi") => {
