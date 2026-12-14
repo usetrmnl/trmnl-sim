@@ -56,6 +56,8 @@ pub struct Esp32c3 {
     hle: HleState,
     /// Light sleep in progress: (wake time, wake on GPIO).
     light_sleep: Option<(Option<u64>, bool)>,
+    /// Faults::light_sleep_no_wake
+    light_sleep_no_wake: bool,
     /// Executed instructions, when recording code coverage.
     coverage: Option<Box<Coverage>>,
 }
@@ -176,6 +178,7 @@ impl Esp32c3 {
             irq_counts: [0; 32],
             hle: HleState::new(periph::Periph::new().mac),
             light_sleep: None,
+            light_sleep_no_wake: false,
             coverage: None,
         };
         m.reset(ResetKind::PowerOn);
@@ -337,6 +340,8 @@ impl Esp32c3 {
                 ResetReason::DeepSleep => "DSLEEP",
                 ResetReason::SwSys => "RTC_SW_SYS_RST",
                 ResetReason::SwCpu => "RTC_SW_CPU_RST",
+                ResetReason::RtcWdt => "RTCWDT_SYS_RST",
+                ResetReason::RtcWdtRtc => "RTCWDT_RTC_RST",
                 _ => "OTHER",
             }
         );
@@ -358,6 +363,10 @@ impl Esp32c3 {
 
     fn service(&mut self) {
         let now = self.bus.now_ns();
+        if let Some(action) = self.bus.rwdt_expired(now, self.light_sleep.is_some()) {
+            self.rwdt_reset(action);
+            return;
+        }
         self.bus.systimer_update(now);
         self.bus.board.update(now);
         self.bus.gpio_sample(now);
@@ -455,6 +464,21 @@ impl Esp32c3 {
             ResetRequest::Cpu => ResetReason::SwCpu,
         };
         self.reset_internal(false);
+    }
+
+    fn lose_light_sleep_wakeups(&mut self) {
+        if self.light_sleep_no_wake {
+            self.light_sleep = Some((None, false));
+        }
+    }
+
+    /// Stage 0 ran out: RESET_RTC (4) also resets the RTC domain, RESET_SYSTEM (3) keeps it.
+    fn rwdt_reset(&mut self, action: u32) {
+        let rtc = action == 4;
+        self.msg(format!("RTC watchdog reset ({})", if rtc { "RTC" } else { "system" }));
+        self.bus.p.reset_reason = if rtc { ResetReason::RtcWdtRtc } else { ResetReason::RtcWdt };
+        self.bus.p.wakeup_cause = 0;
+        self.reset_internal(rtc);
     }
 
     fn reset_internal(&mut self, power_on: bool) {
@@ -630,12 +654,16 @@ impl Machine for Esp32c3 {
                     match r {
                         MachineRequest::DeepSleep { timer_ns, gpio_low_mask } => {
                             self.bus.flash.flush().ok();
+                            if self.bus.rwdt_runs_in_deep_sleep() {
+                                return SliceExit::Halted("RTC watchdog left running into deep sleep".into());
+                            }
                             return SliceExit::DeepSleep { timer_ns, gpio_low_mask };
                         }
                         MachineRequest::Halt(m) => return SliceExit::Halted(m),
                         MachineRequest::LightSleep { timer_ns, gpio } => {
                             let now = self.bus.now_ns();
                             self.light_sleep = Some((timer_ns.map(|t| now + t), gpio));
+                            self.lose_light_sleep_wakeups();
                         }
                         MachineRequest::RtcSleep { wakeup_opt } => {
                             let now = self.bus.now_ns();
@@ -645,6 +673,7 @@ impl Machine for Esp32c3 {
                             let wake = now + (dt as u128 * 1_000_000_000 / self.bus.p.rtc_slow_hz as u128) as u64;
                             let timer = (wakeup_opt & (1 << 3) != 0).then_some(wake);
                             self.light_sleep = Some((timer, wakeup_opt & (1 << 2) != 0));
+                            self.lose_light_sleep_wakeups();
                         }
                     }
                 }
@@ -788,6 +817,7 @@ impl Machine for Esp32c3 {
 
     fn set_faults(&mut self, faults: &sim_api::Faults) -> Result<(), String> {
         self.bus.p.chip_temp_c = faults.chip_temp_c.unwrap_or(25.0);
+        self.light_sleep_no_wake = faults.light_sleep_no_wake;
         crate::faults::apply(faults, &mut self.bus.flash, &mut self.hle.wifi, self.bus.board.as_mut())
     }
 

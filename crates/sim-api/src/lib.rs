@@ -385,6 +385,9 @@ pub struct Faults {
     /// The display never finishes: UC8179 BUSY held low (OG/BWRY); on the TRMNL X, whose
     /// parallel panel has no BUSY line, the PMIC never reports power good.
     pub panel_busy_stuck: bool,
+    /// The ESP32-C3 never wakes from light sleep: its wake-up timer and GPIO wake-up are lost
+    /// (only a reset, such as the RTC watchdog's, gets it out).
+    pub light_sleep_no_wake: bool,
     /// The TRMNL X PMIC reports power good this long after each power-up instead of ~1 ms
     /// (a slow board that still works).
     pub panel_power_good_delay_ms: Option<u64>,
@@ -509,6 +512,9 @@ impl Faults {
         }
         if self.panel_busy_stuck {
             v.push("panel busy stuck".into());
+        }
+        if self.light_sleep_no_wake {
+            v.push("light sleep never wakes".into());
         }
         if let Some(ms) = self.panel_power_good_delay_ms {
             v.push(format!("panel power good after {ms} ms"));

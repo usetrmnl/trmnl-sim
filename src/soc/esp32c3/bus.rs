@@ -384,4 +384,48 @@ mod tests {
         assert!(bus.mc.as_ref().is_some_and(|mc| mc.pending.is_some()));
         assert!(bus.irq_dirty);
     }
+
+    fn bus_with_rwdt(pause_in_sleep: bool) -> C3Bus {
+        let mut bus = C3Bus::new(
+            vec![0; ROM_SIZE].into(),
+            SpiFlash::new(vec![0; 0x1_0000], None),
+            Box::new(super::super::NullBoard),
+        );
+        let hz = bus.p.rtc_slow_hz as u32;
+        bus.write32(0x6000_8094, hz / 2).unwrap(); // stage 0: 1 s (x2: WDT_DELAY_SEL 0)
+        let pause = if pause_in_sleep { 1 << 9 } else { 0 };
+        bus.write32(0x6000_8090, 1 << 31 | 4 << 28 | pause).unwrap(); // enabled, RESET_RTC
+        bus
+    }
+
+    #[test]
+    fn the_rtc_watchdog_resets_after_its_stage_0_hold() {
+        let mut bus = bus_with_rwdt(false);
+        bus.clock.advance_to_ns(999_000_000);
+        assert_eq!(bus.rwdt_expired(bus.now_ns(), false), None);
+        bus.clock.advance_to_ns(1_001_000_000);
+        assert_eq!(bus.rwdt_expired(bus.now_ns(), false), Some(4));
+    }
+
+    #[test]
+    fn a_feed_restarts_the_rtc_watchdog() {
+        let mut bus = bus_with_rwdt(false);
+        bus.clock.advance_to_ns(900_000_000);
+        bus.write32(0x6000_80A4, 1 << 31).unwrap();
+        bus.clock.advance_to_ns(1_800_000_000);
+        assert_eq!(bus.rwdt_expired(bus.now_ns(), false), None);
+    }
+
+    #[test]
+    fn the_rtc_watchdog_pauses_in_light_sleep_only_when_told_to() {
+        let mut paused = bus_with_rwdt(true);
+        paused.clock.advance_to_ns(2_000_000_000);
+        assert_eq!(paused.rwdt_expired(paused.now_ns(), true), None);
+        assert!(!paused.rwdt_runs_in_deep_sleep());
+
+        let mut running = bus_with_rwdt(false);
+        running.clock.advance_to_ns(2_000_000_000);
+        assert_eq!(running.rwdt_expired(running.now_ns(), true), Some(4));
+        assert!(running.rwdt_runs_in_deep_sleep());
+    }
 }
