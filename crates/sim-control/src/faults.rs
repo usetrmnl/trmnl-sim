@@ -50,6 +50,7 @@ pub fn merge_faults(base: &Faults, v: &Value) -> Result<Faults, String> {
             "power_loss" => f.power_loss = if v.is_null() { None } else { Some(power_loss(v)?) },
             "i2c_absent" => f.i2c_absent = if v.is_null() { Vec::new() } else { i2c_addrs(v)? },
             "panel_busy_stuck" => f.panel_busy_stuck = flag(v, k)?,
+            "light_sleep_no_wake" => f.light_sleep_no_wake = flag(v, k)?,
             "panel_power_good_delay_ms" => {
                 f.panel_power_good_delay_ms = match v {
                     Value::Null => None,

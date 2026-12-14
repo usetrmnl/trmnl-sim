@@ -52,7 +52,22 @@ pub enum ResetReason {
     Tg0Wdt = 7,
     RtcWdt = 9,
     SwCpu = 12,
+    /// RTCWDT_RTC_RESET: the RTC watchdog's RESET_RTC stage (digital core and RTC domain).
+    RtcWdtRtc = 16,
 }
+
+/// RTC watchdog (RWDT), stage 0 only: the one ESP-IDF configures (wdt_hal_config_stage). It counts
+/// RTC slow clock time from its last enable or feed, through light sleep unless WDT_PAUSE_IN_SLP is
+/// set (wdt_hal_init sets it; the firmware may clear it).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Rwdt {
+    counted_ns: u64,
+    last_ns: u64,
+}
+
+const RTC_CNTL_WDTCONFIG0: u32 = RTC_CNTL + 0x90;
+const RTC_CNTL_WDTCONFIG1: u32 = RTC_CNTL + 0x94; // stage 0 hold, in slow clock ticks >> (1 + WDT_DELAY_SEL)
+const RTC_CNTL_WDTFEED: u32 = RTC_CNTL + 0xA4;
 
 /// Reset requests raised by register writes, handled by the machine.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -161,6 +176,7 @@ pub struct Periph {
     usb_last_sof: u64,
     pub reset_request: Option<ResetRequest>,
     pub reset_reason: ResetReason,
+    pub rwdt: Rwdt,
     pub wakeup_cause: u32,
     /// RTC slow clock ticks accumulated before the current boot (survives deep sleep).
     pub rtc_ticks_base: u64,
@@ -195,6 +211,7 @@ impl Periph {
             usb_last_sof: 0,
             reset_request: None,
             reset_reason: ResetReason::PowerOn,
+            rwdt: Rwdt::default(),
             wakeup_cause: 0,
             rtc_ticks_base: 0,
             rtc_time_latched: 0,
@@ -489,6 +506,11 @@ impl C3Bus {
             _ if a == RTC_CNTL + 0x0C && v & (1 << 31) != 0 => {
                 self.p.rtc_time_latched = self.rtc_ticks(now);
             }
+            // Enabling or feeding restarts the count (wdt_hal_enable feeds first).
+            _ if a == RTC_CNTL_WDTCONFIG0 || a == RTC_CNTL_WDTFEED && v & (1 << 31) != 0 => {
+                self.p.rwdt = Rwdt { counted_ns: 0, last_ns: now };
+                self.p.store_set(a, if a == RTC_CNTL_WDTFEED { 0 } else { v });
+            }
 
             // SYSTIMER
             _ if (SYSTIMER..SYSTIMER + 0x100).contains(&a) => {
@@ -650,6 +672,32 @@ impl C3Bus {
             _ => 17_500_000 / ((sysclk & 0x3ff) as u64 + 1),
         };
         self.clock.set_hz(hz);
+    }
+
+    /// Stage 0's action (3 = RESET_SYSTEM, 4 = RESET_RTC) once the RTC watchdog has run out.
+    pub fn rwdt_expired(&mut self, now: u64, light_sleep: bool) -> Option<u32> {
+        let cfg0 = self.p.store_get(RTC_CNTL_WDTCONFIG0);
+        let action = (cfg0 >> 28) & 7;
+        // Stage 0's hold has an implicit multiplier (rwdt_ll_config_stage shifts it out).
+        let delay_sel = (self.p.efuse_word(0x34).unwrap_or(0) >> 16) & 3;
+        let hold = (self.p.store_get(RTC_CNTL_WDTCONFIG1) as u128) << (1 + delay_sel);
+        let timeout_ns = (hold * 1_000_000_000 / self.p.rtc_slow_hz as u128) as u64;
+        let w = &mut self.p.rwdt;
+        let dt = now.saturating_sub(w.last_ns);
+        w.last_ns = now;
+        if cfg0 & (1 << 31) == 0 || action == 0 {
+            return None;
+        }
+        if !(light_sleep && cfg0 & (1 << 9) != 0) {
+            w.counted_ns += dt;
+        }
+        (w.counted_ns >= timeout_ns).then_some(action)
+    }
+
+    /// The RTC watchdog keeps counting in deep sleep unless WDT_PAUSE_IN_SLP is set.
+    pub fn rwdt_runs_in_deep_sleep(&self) -> bool {
+        let cfg0 = self.p.store_get(RTC_CNTL_WDTCONFIG0);
+        cfg0 & (1 << 31) != 0 && (cfg0 >> 28) & 7 != 0 && cfg0 & (1 << 9) == 0
     }
 
     pub fn rtc_ticks(&self, now: u64) -> u64 {
