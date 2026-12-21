@@ -206,13 +206,37 @@ following its EN pin) makes the panel's high voltages, and a BQ27427 gauge (0x55
 battery. A refresh changes the glass only if the controllers were powered on and the PMIC's
 rails are up. With the panel's own waveform it is the color refresh of the other Spectra 6
 panels (about 19 s); after the firmware loads one (its 4 s fast mode for the loading and
-message screens), the refresh takes as long as that waveform's timeline and every pixel ends as
-its last drive phase leaves it, so the fast mode shows black and white only. GPIO0 is the
+message screens), that one plays (see [Loaded waveforms](#loaded-waveforms)). GPIO0 is the
 button; BTN3 (GPIO4) and BTN4 (GPIO1) only wake the device: the window has them next to the
 main button, and `POST /button {"down": true, "button": "BTN4"}` holds one. The LED's color
 (cathodes on the expander pulled low) is `led` in `/status` and glows next to the buttons in
 the window. The window draws the Frame as a picture frame, the same bezel on all four sides, in
 oak by default (walnut, black and white in the Display section).
+
+### Loaded waveforms
+
+The fast and partial modes of the color panels replace the panel's built-in color refresh with
+a waveform table the firmware loads into register 0x20: 800 bytes on the Spectra 6 panels
+(TRMNL Frame, reTerminal E1002 and E1004, M5 Paper Color, the 7.3" DIY kit), 535 on the 4-color
+ones (TRMNL BWRY). The simulator plays the table when it is selected (PSR's second byte, bit 7;
+on the Frame, once one is loaded), so a change to a waveform shows in screenshots before it is
+flashed to a device:
+
+- every pixel code runs its own track of drive levels, starting from what is on the glass: a
+  short push to black leaves grey, and a code whose track is empty keeps what it showed;
+- the refresh lasts as long as the table's longest block, at the frame rate PLL (0x30) sets,
+  with the weak levels at the voltages PWR (0x01) sets.
+
+**This ranks waveforms; it does not predict shades.** The table's format and timing are measured
+([epaper-lut-research](https://github.com/jonasniesner/epaper-lut-research)), but how far a frame
+of drive moves the particles is an estimate, fitted to how one reTerminal E1004 ranked a dozen
+waveforms by eye. The same numbers serve every Spectra 6 panel, and the 4-color ones have a
+faster guess of their own. Not modelled: differences between waveforms that both reach full
+black or white, ghosts of the previous image, temperature, and red, blue or green made by a
+loaded table (they come out black, white or yellowish). The numbers are in one place, `Response`
+in `src/devices/epd_waveform.rs`, with the observations behind them; its tests check those, so
+they show what a change to the numbers breaks. Without a loaded table, color refreshes show
+the full colors.
 
 ### SD cards
 
@@ -765,8 +789,9 @@ found this way.
   checked (only the PMIC's PG). SD cards are SPI mode only (no SDMMC host or 4-bit bus), with
   no card-detect switch, instant writes and no erase commands.
 - Timing counts instructions (1 per cycle), not cycles; flash operations are instant.
-- The e-paper model is exact in pixels but approximate in grays and ghosting; the 4-color
-  refresh is a fixed frame sequence.
+- The e-paper model is exact in pixels but approximate in grays and ghosting; the color panels'
+  built-in refresh is a fixed frame sequence, and what a [loaded waveform](#loaded-waveforms)
+  does to the glass is an estimate.
 - OTA to another build needs its ELF in a searched directory.
 - Save points: only deep-sleep ones keep chip state; a powered modem comes back off.
 

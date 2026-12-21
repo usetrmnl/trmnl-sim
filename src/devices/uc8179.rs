@@ -4,11 +4,13 @@
 //! grayscale, fast/partial modes and flashing all look roughly like hardware.
 //!
 //! The same command set also drives color panels with one image plane (`DTM1`) and a
-//! long built-in refresh with no LUT registers ([`ColorPanel`]): the 4-color
+//! long built-in refresh ([`ColorPanel`]): the 4-color
 //! black/white/yellow/red panel of the TRMNL BWRY (GDEM075F52, 2 bits/pixel) and the
 //! 7.3" Spectra 6 panel of the Seeed reTerminal E1002 (GDEP073E01, 4 bits/pixel).
 //! The Waveshare 7.5" black/white/red panel ([`ColorPanel::Bwr`]) instead has two 1-bit
-//! planes: black/white in `DTM1`, red in `DTM2`.
+//! planes: black/white in `DTM1`, red in `DTM2`. The one-plane panels play a waveform table
+//! loaded into register 0x20 instead of their own if `PSR` selects it (their fast and partial
+//! modes, see `epd_waveform`).
 //!
 //! Other black-and-white UC81xx panels (5.83" 648x480, 3.68" 792x528) are the same
 //! controller at another size ([`Uc8179::with_size`]).
@@ -18,12 +20,15 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use sim_api::{Frame, SharedFrame};
 
+use super::epd_waveform::{DEFAULT_RAILS, FrameClock, Rails, Response, Waveform, WaveformRefresh, darkness};
 use crate::savepoint::{StateReader, StateWriter, read_f32s_into};
 
 /// The TRMNL OG's 7.5" panel.
 pub const WIDTH: usize = 800;
 pub const HEIGHT: usize = 480;
 const MS: u64 = 1_000_000;
+/// Longest waveform table a color controller holds.
+const TABLE_MAX: usize = 1024;
 
 #[derive(Clone, Copy)]
 struct Phase {
@@ -52,6 +57,10 @@ pub enum ColorPanel {
     /// E Ink Spectra 6: black/white/yellow/red/blue/green, 4 bits per pixel (reTerminal E1002).
     Spectra6,
 }
+
+/// The color panels' PLL after a reset. The E1004's fast mode sets none (bb_epaper
+/// `epd133_spectra_fast`) and takes about 3.5 s, which is this rate code's 20 ms per frame.
+const COLOR_PLL: u8 = 0x02;
 
 /// The color refresh: the OTP waveform shakes the particles with rapid flashes (one
 /// color every `COLOR_FLASH_MS`) until `image_ms`, then the image settles; BUSY ends at
@@ -108,6 +117,23 @@ impl ColorPanel {
             ColorPanel::Spectra6 => {
                 &[BWRY_BLACK, BWRY_WHITE, BWRY_RED, BWRY_YELLOW, SPECTRA_BLUE, SPECTRA_GREEN, BWRY_WHITE]
             }
+        }
+    }
+
+    /// The frame times of the panel's usual controller (see [`Uc8179::with_frame_clock`]).
+    fn frame_clock(self) -> FrameClock {
+        match self {
+            ColorPanel::Spectra6 => FrameClock::SPECTRA,
+            ColorPanel::Bwr | ColorPanel::Bwry => FrameClock::BWRY,
+        }
+    }
+
+    /// Decode a waveform table from register 0x20.
+    fn waveform(self, table: &[u8]) -> Option<(Waveform, &'static Response)> {
+        match self {
+            ColorPanel::Bwr => None,
+            ColorPanel::Bwry => Waveform::bwry(table).map(|w| (w, &Response::BWRY)),
+            ColorPanel::Spectra6 => Waveform::spectra6(table).map(|w| (w, &Response::SPECTRA)),
         }
     }
 
@@ -225,6 +251,14 @@ pub struct Uc8179 {
     /// Show the flashes of a color refresh (else the old image stays up).
     pub flashing: bool,
     color_refresh: Option<(u64, usize)>,
+    /// Color panel: the second PSR byte (bit 7 plays the table instead of the built-in
+    /// waveform), the rail voltages (PWR), and the waveform table loaded into register 0x20.
+    psr2: u8,
+    rails: Rails,
+    table: Vec<u8>,
+    clock: FrameClock,
+    /// The refresh in progress is a loaded waveform's: its start, and the waveform playing.
+    waveform_refresh: Option<(u64, WaveformRefresh)>,
     pub frame: SharedFrame,
     pub refresh_count: u64,
     /// Fault: BUSY_N held low forever (the controller never finishes).
@@ -275,6 +309,11 @@ impl Uc8179 {
             k_white: K_WHITE,
             color: None,
             color_refresh: None,
+            psr2: 0,
+            rails: DEFAULT_RAILS,
+            table: Vec::new(),
+            clock: FrameClock::BWRY,
+            waveform_refresh: None,
             flashing: true,
             frame: Arc::new(Mutex::new(frame)),
             refresh_count: 0,
@@ -287,6 +326,12 @@ impl Uc8179 {
     pub fn with_response(mut self, (k_black, k_white): (f32, f32)) -> Self {
         self.k_black = k_black;
         self.k_white = k_white;
+        self
+    }
+
+    /// A color panel whose controller has other frame times than its kind's usual one.
+    pub fn with_frame_clock(mut self, clock: FrameClock) -> Self {
+        self.clock = clock;
         self
     }
 
@@ -308,6 +353,8 @@ impl Uc8179 {
     pub fn new_color_sized(rev: u32, kind: ColorPanel, w: usize, h: usize) -> Self {
         let mut p = Self::with_size(rev, w, h);
         p.color = Some((kind, kind.white_ram(w * h)));
+        p.clock = kind.frame_clock();
+        p.pll = COLOR_PLL;
         p.frame.lock().rgb = Some(vec![255; w * h * 3]);
         p
     }
@@ -347,6 +394,9 @@ impl Uc8179 {
         w.u64(self.busy_until);
         w.u8(self.temperature_c as u8);
         w.opt_bytes(self.color.as_ref().map(|c| c.1.as_slice()));
+        w.u8(self.psr2);
+        w.bytes(&self.rails);
+        w.bytes(&self.table);
     }
 
     /// Load `save_state` output. Without `powered` the controller comes back as after
@@ -359,6 +409,7 @@ impl Uc8179 {
         fresh.frame = self.frame.clone();
         fresh.flashing = self.flashing;
         (fresh.k_black, fresh.k_white) = (self.k_black, self.k_white);
+        fresh.clock = self.clock;
         fresh.temperature_c = self.temperature_c;
         *self = fresh;
         read_f32s_into(r, &mut self.state)?;
@@ -415,6 +466,9 @@ impl Uc8179 {
             (None, None) => {}
             _ => anyhow::bail!("save point display is of a different panel type"),
         }
+        self.psr2 = r.u8()?;
+        self.rails = r.array()?;
+        self.table = r.bytes()?.to_vec();
         Ok(())
     }
 
@@ -422,7 +476,10 @@ impl Uc8179 {
     fn reset(&mut self) {
         self.psr = 0x1f;
         self.cdi = [0x11, 0x07];
-        self.pll = 0x06;
+        self.pll = if self.color.is_some() { COLOR_PLL } else { 0x06 };
+        self.psr2 = 0;
+        self.rails = DEFAULT_RAILS;
+        self.table.clear();
         self.partial_mode = false;
         self.window = (0, 0, self.w, self.h);
         self.cascade = 0;
@@ -442,6 +499,9 @@ impl Uc8179 {
 
     /// Next time the panel wants to be polled (for refresh animation / busy release).
     pub fn next_event(&self, now: u64) -> Option<u64> {
+        if let Some((start, r)) = &self.waveform_refresh {
+            return Some(start + r.next_ns());
+        }
         if let (Some((start, shown)), Some(kind)) = (self.color_refresh, self.color_panel()) {
             let next = kind.stage(shown).map_or(kind.refresh_ms(), |s| s.0);
             return Some(start + next * MS);
@@ -559,6 +619,7 @@ impl Uc8179 {
             0x10 | 0x13 if self.partial_mode => {
                 self.data_ptr = 0;
             }
+            0x20 => self.table.clear(),
             0x40 => self.respond(&[(self.temperature_c as u8), 0]),
             0x70 => {
                 let r = self.rev.to_be_bytes();
@@ -593,10 +654,13 @@ impl Uc8179 {
     fn apply_args(&mut self, _now: u64) {
         let a = &self.args;
         match self.cmd {
+            0x00 if a.len() == 2 => self.psr2 = a[1],
             0x00 => self.psr = a[0],
+            0x01 if a.len() <= self.rails.len() => self.rails[a.len() - 1] = a[a.len() - 1],
             0x07 if a[0] == 0xa5 => {
                 self.asleep = true;
             }
+            0x20 if self.color.is_some() && self.table.len() < TABLE_MAX => self.table.push(a[a.len() - 1]),
             0x20..=0x25 => {
                 let i = (self.cmd - 0x20) as usize;
                 if a.len() <= 42 {
@@ -738,9 +802,24 @@ impl Uc8179 {
 
     fn start_color_refresh(&mut self, now: u64) {
         let Some(kind) = self.color_panel() else { return };
+        self.refresh_count += 1;
+        let loaded = if self.psr2 & 0x80 != 0 { kind.waveform(&self.table) } else { None };
+        // A refresh cut short by this one leaves the glass where it got to
+        self.color_refresh = None;
+        self.waveform_refresh = None;
+        if let Some((waveform, response)) = loaded {
+            let start = match &self.frame.lock().rgb {
+                Some(rgb) => rgb.as_chunks().0.to_vec(),
+                None => return,
+            };
+            let r = WaveformRefresh::new(waveform, response, self.clock, self.pll, self.rails, start);
+            log::debug!("uc8179: {kind:?} refresh with the loaded waveform, {} ms", r.duration_ns() / MS);
+            self.busy_until = now + r.duration_ns();
+            self.waveform_refresh = Some((now, r));
+            return;
+        }
         self.busy_until = now + kind.refresh_ms() * MS;
         self.color_refresh = Some((now, 0));
-        self.refresh_count += 1;
         log::debug!("uc8179: {kind:?} refresh");
         self.update(now);
     }
@@ -762,14 +841,35 @@ impl Uc8179 {
             };
             let c = kind.rgb(solid.unwrap_or_else(code));
             rgb[i * 3..i * 3 + 3].copy_from_slice(&c);
-            let luma = (c[0] as u32 * 30 + c[1] as u32 * 59 + c[2] as u32 * 11) / 100;
-            frame.pixels[i] = 255 - luma as u8;
+            frame.pixels[i] = darkness(c);
             self.state[i] = frame.pixels[i] as f32 / 255.0;
         }
         frame.generation += 1;
     }
 
+    /// Advance a refresh that plays a loaded waveform.
+    fn update_waveform(&mut self, now: u64) {
+        let (Some((start, r)), Some((kind, ram))) = (&mut self.waveform_refresh, &self.color) else { return };
+        let elapsed = now.saturating_sub(*start);
+        if elapsed < r.next_ns() {
+            return;
+        }
+        r.advance(elapsed);
+        let done = elapsed >= r.duration_ns();
+        if done || self.flashing {
+            let mut frame = self.frame.lock();
+            r.paint(&mut frame, (0..self.w * self.h).map(|i| (i, kind.code(ram, i))));
+            for (s, &p) in self.state.iter_mut().zip(&frame.pixels) {
+                *s = p as f32 / 255.0;
+            }
+        }
+        if done {
+            self.waveform_refresh = None;
+        }
+    }
+
     fn update_color(&mut self, now: u64) {
+        self.update_waveform(now);
         let (Some((start, mut shown)), Some(kind)) = (self.color_refresh, self.color_panel()) else { return };
         let elapsed_ms = now.saturating_sub(start) / MS;
         // Only the latest stage that has started matters.
@@ -904,6 +1004,12 @@ impl crate::devices::epd::SpiEpd for Uc8179 {
     fn set_busy_stuck(&mut self, stuck: bool) {
         self.busy_stuck = stuck;
     }
+    fn drive_settings(&self) -> Option<(u8, Rails)> {
+        self.color.is_some().then_some((self.pll, self.rails))
+    }
+    fn set_drive_settings(&mut self, pll: u8, rails: Rails) {
+        (self.pll, self.rails) = (pll, rails);
+    }
     fn save_state(&self, w: &mut StateWriter, powered: bool) {
         Uc8179::save_state(self, w, powered);
     }
@@ -914,6 +1020,7 @@ impl crate::devices::epd::SpiEpd for Uc8179 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::epd_waveform::tables;
     use super::*;
 
     fn cmd(p: &mut Uc8179, now: u64, c: u8, data: &[u8]) {
@@ -1058,6 +1165,93 @@ mod tests {
         }
         assert_eq!(at(7 * w8 + 10), vec![255; 3]); // 0x10: white, then black
         assert_eq!(at(7 * w8 + 11), vec![0; 3]);
+    }
+
+    /// A fast refresh as bb_epaper does one: PSR selects the table loaded into 0x20.
+    fn fast_refresh(p: &mut Uc8179, now: u64, psr: &[u8], table: &[u8], pll: u8, img: &[u8]) {
+        cmd(p, now, 0x00, psr);
+        cmd(p, now, 0x20, table);
+        cmd(p, now, 0x30, &[pll]);
+        cmd(p, now, 0x04, &[]);
+        cmd(p, now, 0x10, img);
+        cmd(p, now, 0x12, &[0x00]);
+    }
+
+    #[test]
+    fn spectra6_plays_the_loaded_waveform_if_psr_selects_it() {
+        let kind = ColorPanel::Spectra6;
+        let first = |p: &Uc8179| -> [[u8; 3]; 4] {
+            p.frame.lock().rgb.as_ref().unwrap().as_chunks().0[..4].try_into().unwrap()
+        };
+        // Black, white, yellow, red
+        let img = [0x01, 0x23];
+        let table = tables::bb_epaper_fast();
+        for (psr2, plays) in [(0xe9, true), (0x69, false)] {
+            let mut p = Uc8179::new_color_sized(0, kind, 8, 1);
+            fast_refresh(&mut p, 0, &[0x5f, psr2], &table, 3, &img);
+            let done = if plays { 171 * 20_210 * 1000 } else { kind.refresh_ms() * MS };
+            assert!(!p.busy_n(done - 1) && p.busy_n(done), "{psr2:#x}");
+            let (mut t, mut darkest) = (0, 255);
+            while let Some(n) = p.next_event(t).filter(|&n| n <= done && n > t) {
+                p.update(n);
+                darkest = darkest.min(first(&p)[1][0]);
+                t = n;
+            }
+            assert_eq!(t, done);
+            let [black, white, yellow, red] = first(&p);
+            if plays {
+                assert!((30..90).contains(&black[0]), "10 frames of K leave grey: {black:?}");
+                assert!(white[0] == 255 && white == yellow && white == red, "{white:?} {yellow:?} {red:?}");
+                assert!(darkest < 200, "the shake shows: {darkest}");
+            } else {
+                assert_eq!([black, white, yellow, red], [[0; 3], [255; 3], [255, 255, 0], [255, 0, 0]]);
+            }
+        }
+        // A reset forgets the table
+        let mut p = Uc8179::new_color_sized(0, kind, 8, 1);
+        cmd(&mut p, 0, 0x20, &table);
+        p.set_pins(0, true, true, false, false, false);
+        fast_refresh(&mut p, 0, &[0x5f, 0xe9], &[], 3, &img);
+        assert!(!p.busy_n(10_000 * MS));
+    }
+
+    #[test]
+    fn a_partial_table_adds_black_to_the_image() {
+        let mut p = Uc8179::new_color_sized(0, ColorPanel::Spectra6, 8, 1);
+        p.flashing = false;
+        let at = |p: &Uc8179, i: usize| p.frame.lock().rgb.as_ref().unwrap()[i * 3..i * 3 + 3].to_vec();
+        // Red, black, white, white; then the third pixel black and the others "white"
+        cmd(&mut p, 0, 0x10, &[0x30, 0x11, 0x11, 0x11]);
+        cmd(&mut p, 0, 0x12, &[0x00]);
+        p.update(20_000 * MS);
+        let start = 20_000 * MS;
+        fast_refresh(&mut p, start, &[0x5f, 0xe9], &tables::bb_epaper_part(), 3, &[0x11, 0x01, 0x11, 0x11]);
+        let done = start + 8 * 20_210 * 1000;
+        p.update(done - 1);
+        assert_eq!(at(&p, 2), [255; 3], "no flashing: nothing shows until the end");
+        p.update(done);
+        assert!(p.busy_n(done));
+        assert_eq!((at(&p, 0), at(&p, 1), at(&p, 3)), (vec![255, 0, 0], vec![0; 3], vec![255; 3]));
+        assert!(at(&p, 2)[0] < 128, "{:?}", at(&p, 2));
+        assert_eq!(p.refresh_count, 2);
+    }
+
+    #[test]
+    fn a_loaded_table_survives_a_save_point() {
+        let mut p = Uc8179::new_color_sized(0, ColorPanel::Spectra6, 8, 1);
+        cmd(&mut p, 0, 0x00, &[0x5f, 0xe9]);
+        cmd(&mut p, 0, 0x01, &[0x3f, 0x00, 0x32, 0x2a, 0x0e, 0x2a]);
+        cmd(&mut p, 0, 0x20, &tables::bb_epaper_fast());
+        let mut w = StateWriter::new();
+        p.save_state(&mut w, true);
+        let saved = w.into_bytes();
+        let mut q = Uc8179::new_color_sized(0, ColorPanel::Spectra6, 8, 1);
+        let mut r = StateReader::new(&saved);
+        q.restore_state(&mut r, true).unwrap();
+        r.finish().unwrap();
+        cmd(&mut q, 0, 0x12, &[0x00]);
+        assert!(q.busy_n(5_000 * MS), "plays the table");
+        assert_eq!(q.rails, p.rails);
     }
 
     #[test]
