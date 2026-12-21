@@ -7,6 +7,7 @@
 use super::Board;
 use crate::devices::dual_epd::DualSpiEpd;
 use crate::devices::epd::SpiEpd;
+use crate::devices::epd_waveform::FrameClock;
 use crate::devices::i2c::I2cBus;
 use crate::devices::i2c::axp2101::Axp2101;
 use crate::devices::i2c::bq27220::Bq27220;
@@ -135,10 +136,13 @@ impl Panel {
             Panel::Ssd1677Ep397 => Box::new(Ssd16xx::new(Glass::Ep397)),
             Panel::Ssd1677Ep397Flipped => Box::new(Ssd16xx::new(Glass::Ep397Flipped)),
             Panel::Ssd1683Ep42b => Box::new(Ssd16xx::new(Glass::Ep42b)),
-            Panel::SeeedE1004 => Box::new(DualSpiEpd::new(
-                Box::new(Uc8179::new_color_sized(rev, ColorPanel::Spectra6, 600, 1600)),
-                Box::new(Uc8179::new_color_sized(rev, ColorPanel::Spectra6, 600, 1600)),
-            )),
+            Panel::SeeedE1004 => {
+                let half = || {
+                    let c = Uc8179::new_color_sized(rev, ColorPanel::Spectra6, 600, 1600);
+                    Box::new(c.with_frame_clock(FrameClock::SPECTRA_DUAL))
+                };
+                Box::new(DualSpiEpd::new(half(), half()))
+            }
         }
     }
 

@@ -15,15 +15,15 @@
 //!
 //! A refresh (`DRF`) plays the built-in (OTP) waveform, a Spectra 6 color refresh, unless a
 //! waveform was loaded with command 0x20 since the last reset: the firmware's fast mode
-//! (`epdBuildFastLUT`), whose length and final drive per pixel code come from the table (see
-//! [`RegLut`]). Either way the glass only changes if the controller was powered on (`PON`)
-//! and the board's high-voltage rails are up (`set_rails`).
+//! (`uc3SecLUT`), see `epd_waveform`. Either way the glass only changes if the controller was
+//! powered on (`PON`) and the board's high-voltage rails are up (`set_rails`).
 
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 use sim_api::{Frame, SharedFrame};
 
+use super::epd_waveform::{DEFAULT_RAILS, FrameClock, Response, Waveform, WaveformRefresh, darkness};
 use crate::savepoint::{StateReader, StateWriter};
 
 pub const WIDTH: usize = 2560;
@@ -39,8 +39,9 @@ pub const BANDS: [(usize, usize); CONTROLLERS] =
     [(0, 400), (400, 400), (800, 400), (1200, 80), (1280, 400), (1680, 400), (2080, 400), (2480, 80)];
 
 const MS: u64 = 1_000_000;
-/// The waveform's frame rate (the firmware's fast table: 200 frames = 4 s).
-const FRAME_NS: u64 = 20 * MS;
+/// A loaded waveform's frame rate, which the firmware leaves alone (its fast table: 200
+/// frames = 4 s).
+const CLOCK: FrameClock = FrameClock([20_000; 8]);
 /// Power on/off (`PON`, `POF`): BUSY while the controller's charge pumps settle.
 const POWER_NS: u64 = 20 * MS;
 
@@ -58,108 +59,57 @@ const FLASH_MS: u64 = 100;
 const OTP_IMAGE_MS: u64 = 12_000;
 const OTP_REFRESH_MS: u64 = 19_000;
 const OTP_FLASHES: &[u8] = &[BLACK, WHITE, RED, YELLOW, BLUE, GREEN, WHITE];
-/// A loaded waveform's shaking, shown as black and white flashes.
-const REG_FLASHES: &[u8] = &[BLACK, WHITE];
-
-/// What a pixel code ends up as under a loaded waveform: its last driven phase.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Drive {
-    /// Never driven: the pixel keeps what it showed.
-    Keep,
-    Black,
-    White,
-}
-
-/// A waveform table loaded with command 0x20 (800 bytes), in the format the firmware's
-/// `epdBuildFastLUT` writes: 7 ignored bytes, then 9 blocks of 8 rows of 11 bytes, the first
-/// the timeline (its length is the refresh's) and then one per pixel code 0..7. Each row's
-/// repeat count is the byte before it. A row is two groups of three phases; byte 0/1 hold
-/// group a/b's source levels, bytes 2..5 / 6..9 its three phase lengths and repeat count.
-/// Counts are stored inverted with their bits shuffled (`lutNum`).
-#[derive(Clone, Debug, PartialEq)]
-struct RegLut {
-    frames: u32,
-    drive: [Drive; 8],
-}
-
-/// `lutNum`'s bit order: value bit `i` is stored (inverted) in bit `COUNT_BITS[i]`.
-const COUNT_BITS: [u8; 8] = [4, 7, 6, 1, 0, 3, 2, 5];
-/// Level bits (cleared = on) of phases 0..2 in a level byte; phase 2's black is bit 5 of its
-/// length byte instead, which leaves that length 7 bits.
-const LEVEL_S: [u8; 3] = [2, 1, 4];
-const LEVEL_W: [u8; 3] = [5, 0, 7];
-const LEVEL_K: [u8; 2] = [3, 6];
-
-fn count(raw: u8) -> u32 {
-    (0..8).filter(|&i| raw >> COUNT_BITS[i] & 1 == 0).map(|i| 1u32 << i).sum()
-}
-
-impl RegLut {
-    fn decode(t: &[u8]) -> Option<RegLut> {
-        if t.len() < 8 + 9 * 88 {
-            return None;
-        }
-        // (frames, last driven level) of one block
-        let block = |b: usize| {
-            let (mut frames, mut last) = (0u32, Drive::Keep);
-            for r in 0..8 {
-                let row = &t[8 + b * 88 + r * 11..][..11];
-                let m = count(t[8 + b * 88 + r * 11 - 1]);
-                for g in 0..2 {
-                    let (levels, times) = (row[g], &row[2 + g * 4..6 + g * 4]);
-                    let rpt = count(times[3]);
-                    for p in 0..3 {
-                        let len = if p == 2 { count(times[2]) & 0x7f } else { count(times[p]) };
-                        frames += m * rpt * len;
-                        let black = if p < 2 { levels >> LEVEL_K[p] & 1 == 0 } else { times[2] >> 5 & 1 == 0 };
-                        let white = levels >> LEVEL_S[p] & 1 == 0 || levels >> LEVEL_W[p] & 1 == 0;
-                        if m * rpt * len > 0 && (black || white) {
-                            last = if black { Drive::Black } else { Drive::White };
-                        }
-                    }
-                }
-            }
-            (frames, last)
-        };
-        Some(RegLut { frames: block(0).0, drive: std::array::from_fn(|code| block(code + 1).1) })
-    }
-
-    fn ms(&self) -> u64 {
-        self.frames as u64 * FRAME_NS / MS
-    }
+/// What a refresh in progress plays.
+enum Play {
+    /// The built-in waveform; the stages shown so far.
+    BuiltIn {
+        shown: usize,
+    },
+    Loaded(WaveformRefresh),
 }
 
 /// A refresh in progress on one controller.
-#[derive(Clone, Debug)]
 struct Refresh {
     start: u64,
-    /// The loaded waveform it plays (`None`: the built-in one).
-    lut: Option<RegLut>,
+    play: Play,
     /// The glass changes (PON sent and the rails up).
     drives: bool,
-    /// Stages shown so far.
-    shown: usize,
 }
 
 impl Refresh {
-    fn image_ms(&self) -> u64 {
-        self.lut.as_ref().map_or(OTP_IMAGE_MS, RegLut::ms)
-    }
-
-    fn end_ms(&self) -> u64 {
-        self.lut.as_ref().map_or(OTP_REFRESH_MS, RegLut::ms)
-    }
-
-    /// Stage `i`: (start ms, a solid flash code or `None` for the image).
-    fn stage(&self, i: usize) -> Option<(u64, Option<u8>)> {
-        let flashes = (self.image_ms() / FLASH_MS) as usize;
-        let colors = if self.lut.is_some() { REG_FLASHES } else { OTP_FLASHES };
-        match i {
-            _ if i < flashes => Some((i as u64 * FLASH_MS, Some(colors[i % colors.len()]))),
-            _ if i == flashes => Some((self.image_ms(), None)),
-            _ => None,
+    fn duration_ns(&self) -> u64 {
+        match &self.play {
+            Play::BuiltIn { .. } => OTP_REFRESH_MS * MS,
+            Play::Loaded(r) => r.duration_ns(),
         }
     }
+
+    /// When the glass next changes, from the start of the refresh.
+    fn next_ns(&self) -> u64 {
+        match &self.play {
+            Play::BuiltIn { shown } => otp_stage(*shown).map_or(OTP_REFRESH_MS, |s| s.0) * MS,
+            Play::Loaded(r) => r.next_ns(),
+        }
+    }
+}
+
+/// Stage `i` of the built-in refresh: (start ms, a solid flash code or `None` for the image).
+fn otp_stage(i: usize) -> Option<(u64, Option<u8>)> {
+    let flashes = (OTP_IMAGE_MS / FLASH_MS) as usize;
+    match i {
+        _ if i < flashes => Some((i as u64 * FLASH_MS, Some(OTP_FLASHES[i % OTP_FLASHES.len()]))),
+        _ if i == flashes => Some((OTP_IMAGE_MS, None)),
+        _ => None,
+    }
+}
+
+/// The pixels of controller `k`'s band: (index in the frame, pixel code in its RAM).
+fn band(k: usize, ram: &[u8]) -> impl Iterator<Item = (usize, u8)> {
+    let (x0, w) = BANDS[k];
+    (0..HEIGHT).flat_map(move |y| {
+        let line = &ram[y / 2 * LINE..][..w];
+        line.iter().enumerate().map(move |(b, &v)| (y * WIDTH + x0 + b, if y % 2 == 0 { v >> 4 } else { v & 0x0f }))
+    })
 }
 
 struct Controller {
@@ -340,15 +290,25 @@ impl FrameEpd {
                     c.busy_until = now + POWER_NS;
                 }
                 0x12 => {
-                    let lut = if c.lut.is_empty() { None } else { RegLut::decode(&c.lut) };
                     let drives = c.on && rails;
                     if !drives {
                         log::debug!("frame epd: controller {k} refresh without PON or the PMIC's rails");
                     }
-                    let r = Refresh { start: now, lut, drives, shown: 0 };
-                    c.busy_until = now + r.end_ms() * MS;
+                    let play = match Waveform::spectra6(&c.lut) {
+                        Some(w) => {
+                            let start = match &self.frame.lock().rgb {
+                                Some(rgb) => band(k, &c.ram).map(|(i, _)| rgb.as_chunks().0[i]).collect(),
+                                None => Vec::new(),
+                            };
+                            // The weak rails are the PMIC's; the firmware's fast mode was tuned on them
+                            Play::Loaded(WaveformRefresh::new(w, &Response::SPECTRA, CLOCK, 0, DEFAULT_RAILS, start))
+                        }
+                        None => Play::BuiltIn { shown: 0 },
+                    };
+                    let r = Refresh { start: now, play, drives };
+                    c.busy_until = now + r.duration_ns();
+                    log::debug!("frame epd: controller {k} refresh, {} ms", r.duration_ns() / MS);
                     c.refresh = Some(r);
-                    log::debug!("frame epd: controller {k} refresh {:?}", c.refresh.as_ref().map(|r| &r.lut));
                     return (0, true);
                 }
                 // Temperature (TSC): integer degrees, then fraction
@@ -388,7 +348,7 @@ impl FrameEpd {
         self.ctrl
             .iter()
             .flat_map(|c| {
-                let stage = c.refresh.as_ref().map(|r| r.start + r.stage(r.shown).map_or(r.end_ms(), |s| s.0) * MS);
+                let stage = c.refresh.as_ref().map(|r| r.start + r.next_ns());
                 stage.into_iter().chain(Some(c.busy_until))
             })
             .filter(|&t| t > now)
@@ -399,51 +359,47 @@ impl FrameEpd {
     pub fn update(&mut self, now: u64) {
         for k in 0..CONTROLLERS {
             let Some(mut r) = self.ctrl[k].refresh.take() else { continue };
-            let elapsed_ms = now.saturating_sub(r.start) / MS;
-            let mut stage = None;
-            while let Some((at, what)) = r.stage(r.shown)
-                && at <= elapsed_ms
-            {
-                stage = Some(what);
-                r.shown += 1;
+            let elapsed = now.saturating_sub(r.start);
+            let done = elapsed >= r.duration_ns();
+            match &mut r.play {
+                Play::BuiltIn { shown } => {
+                    let mut stage = None;
+                    while let Some((at, what)) = otp_stage(*shown)
+                        && at * MS <= elapsed
+                    {
+                        stage = Some(what);
+                        *shown += 1;
+                    }
+                    if let Some(what) = stage
+                        && r.drives
+                        && (what.is_none() || self.flashing)
+                    {
+                        self.show(k, what);
+                    }
+                }
+                Play::Loaded(w) if elapsed >= w.next_ns() => {
+                    w.advance(elapsed);
+                    if r.drives && (done || self.flashing) {
+                        w.paint(&mut self.frame.lock(), band(k, &self.ctrl[k].ram));
+                    }
+                }
+                Play::Loaded(_) => {}
             }
-            if let Some(what) = stage
-                && r.drives
-                && (what.is_none() || self.flashing)
-            {
-                self.show(k, what, r.lut.as_ref());
-            }
-            if elapsed_ms < r.end_ms() {
+            if !done {
                 self.ctrl[k].refresh = Some(r);
             }
         }
     }
 
     /// Show a solid flash color, or (`None`) the controller's image, on its band.
-    fn show(&mut self, k: usize, solid: Option<u8>, lut: Option<&RegLut>) {
-        let (x0, w) = BANDS[k];
-        let ram = &self.ctrl[k].ram;
+    fn show(&mut self, k: usize, solid: Option<u8>) {
         let mut frame = self.frame.lock();
         let frame = &mut *frame;
         let rgb = frame.rgb.get_or_insert_with(|| vec![255; WIDTH * HEIGHT * 3]);
-        for y in 0..HEIGHT {
-            let line = &ram[y / 2 * LINE..][..LINE];
-            for b in 0..w {
-                let code = solid.unwrap_or(if y % 2 == 0 { line[b] >> 4 } else { line[b] & 0x0f });
-                let code = match (solid, lut) {
-                    (None, Some(l)) => match l.drive[code as usize & 7] {
-                        Drive::Keep => continue,
-                        Drive::Black => BLACK,
-                        Drive::White => WHITE,
-                    },
-                    _ => code,
-                };
-                let c = rgb_of(code);
-                let i = y * WIDTH + x0 + b;
-                rgb[i * 3..i * 3 + 3].copy_from_slice(&c);
-                let luma = (c[0] as u32 * 30 + c[1] as u32 * 59 + c[2] as u32 * 11) / 100;
-                frame.pixels[i] = 255 - luma as u8;
-            }
+        for (i, code) in band(k, &self.ctrl[k].ram) {
+            let c = rgb_of(solid.unwrap_or(code));
+            rgb[i * 3..i * 3 + 3].copy_from_slice(&c);
+            frame.pixels[i] = darkness(c);
         }
         frame.generation += 1;
     }
@@ -534,98 +490,41 @@ fn rgb_of(code: u8) -> [u8; 3] {
 
 #[cfg(test)]
 mod tests {
+    use super::super::epd_waveform::tables::*;
     use super::*;
 
-    /// The firmware's fast waveform, built as `epdBuildFastLUT` does (lib/frame/src/epd.cpp).
-    mod firmware_lut {
-        pub const LV_0: u8 = 0;
-        pub const LV_S: u8 = 1;
-        pub const LV_W: u8 = 2;
-        pub const LV_K: u8 = 4;
-        /// (levels, frames, repeats)
-        pub type Group = ([u8; 3], [u8; 3], u8);
-        /// (repeats, group a, group b)
-        pub type Row = (u8, Group, Group);
-        const NONE: Group = ([0; 3], [0; 3], 0);
-        pub const END: Row = (0, NONE, NONE);
-        pub fn shake(n: u8) -> Group {
-            ([LV_K, LV_S, LV_0], [4, 4, 0], n)
-        }
-        pub fn idle(n: u8) -> Group {
-            ([LV_0; 3], [n, 0, 0], 1)
-        }
-        pub fn k(n: u8) -> Group {
-            ([LV_K, LV_0, LV_0], [n, 0, 0], 1)
-        }
-        pub fn pump(k: u8, w: u8, n: u8) -> Group {
-            ([LV_K, LV_W, LV_0], [k, w, 0], n)
-        }
-
-        fn lut_num(v: u8) -> u8 {
-            const BIT: [u8; 8] = [4, 7, 6, 1, 0, 3, 2, 5];
-            (0..8).filter(|&i| v & 1 << i != 0).fold(0xff, |raw, i| raw & !(1 << BIT[i]))
-        }
-
-        fn put_row(t: &mut [u8], at: usize, (m, a, b): Row) {
-            const S: [u8; 3] = [2, 1, 4];
-            const W: [u8; 3] = [5, 0, 7];
-            const K: [u8; 2] = [3, 6];
-            t[at - 1] = lut_num(m);
-            for (g, (lv, fr, rpt)) in [a, b].into_iter().enumerate() {
-                let times = at + 2 + g * 4;
-                let mut levels = 0xffu8;
-                for p in 0..3 {
-                    t[times + p] = lut_num(fr[p]);
-                    if lv[p] & LV_S != 0 {
-                        levels &= !(1 << S[p]);
-                    }
-                    if lv[p] & LV_W != 0 {
-                        levels &= !(1 << W[p]);
-                    }
-                    if lv[p] & LV_K != 0 {
-                        if p < 2 {
-                            levels &= !(1 << K[p]);
-                        } else {
-                            t[times + 2] &= !(1 << 5);
-                        }
-                    }
-                }
-                t[times + 3] = lut_num(rpt);
-                t[at + g] = levels;
-            }
-        }
-
-        /// The table for a timeline and the tracks of pixel codes 0..7.
-        pub fn build(timeline: [Row; 2], tracks: [[Row; 2]; 8]) -> Vec<u8> {
-            let mut t = vec![0xffu8; 800];
-            for (block, track) in std::iter::once(timeline).chain(tracks).enumerate() {
-                for (r, row) in track.into_iter().enumerate() {
-                    put_row(&mut t, 8 + block * 88 + r * 11, row);
-                }
-            }
-            t
-        }
+    /// A fast waveform with a long shake and a short last push for black.
+    fn fast_lut() -> Vec<u8> {
+        let timeline = [(1, ([LV_0; 3], [4, 4, 0], 24), idle(8)), END];
+        let black = [(1, pump(4, LV_S, 4, 24), k(8)), END];
+        let white = [(1, pump(4, LV_S, 4, 6), pump(3, LV_W, 16, 8)), END];
+        build(timeline, [black, white, white, white, white, white, white, white])
     }
 
-    fn fast_lut() -> Vec<u8> {
-        use firmware_lut::*;
-        let timeline = [(1, ([LV_0; 3], [4, 4, 0], 24), idle(8)), END];
-        let black = [(1, shake(24), k(8)), END];
-        let white = [(1, shake(6), pump(3, 16, 8)), END];
-        build(timeline, [black, white, white, white, white, white, white, white])
+    /// The firmware's `uc3SecLUT` (lib/frame/src/epd.cpp): black gets its 24 frames of K in
+    /// the pauses of white's pump.
+    fn firmware_lut() -> Vec<u8> {
+        let row = |a, b| (1, pump(4, a, 4, 6), pump(3, b, 16, 8));
+        let timeline = [(1, ([LV_0; 3], [4, 4, 0], 6), ([LV_0; 3], [3, 16, 0], 8)), END];
+        let mut tracks = [[row(LV_S, LV_W), END]; 8];
+        tracks[0] = [row(LV_S, LV_0), END];
+        build(timeline, tracks)
     }
 
     #[test]
     fn decodes_the_firmwares_fast_waveform() {
-        let lut = RegLut::decode(&fast_lut()).unwrap();
-        assert_eq!(lut.frames, 200, "4 seconds");
-        assert_eq!(lut.drive[0], Drive::Black);
-        assert!(lut.drive[1..].iter().all(|&d| d == Drive::White), "{:?}", lut.drive);
-        // The table it replaced (uc3SecLUT): block 0 alone, also 200 frames
+        // The start of its blocks 0..2, as in the firmware
+        let lut = firmware_lut();
+        assert_eq!(lut[7..18], [0xef, 0xff, 0xff, 0xbf, 0xbf, 0xff, 0x3f, 0x6f, 0xfe, 0xff, 0xfd]);
+        assert_eq!(lut[96..106], [0xf5, 0xf7, 0xbf, 0xbf, 0xff, 0x3f, 0x6f, 0xfe, 0xff, 0xfd]);
+        assert_eq!(lut[184..194], [0xf5, 0xf6, 0xbf, 0xbf, 0xff, 0x3f, 0x6f, 0xfe, 0xff, 0xfd]);
+        // Block 0 alone, also 200 frames
         let mut old = vec![0xffu8; 800];
         old[7] = 0xef;
         old[8..19].copy_from_slice(&[0xff, 0xff, 0xbf, 0xbf, 0xff, 0xfc, 0xfd, 0xff, 0xff, 0xef, 0xff]);
-        assert_eq!(RegLut::decode(&old).unwrap().frames, 200);
+        for t in [lut, fast_lut(), old] {
+            assert_eq!(Waveform::spectra6(&t).unwrap().frames(), 200, "4 seconds");
+        }
     }
 
     /// The firmware's sequence: select all, a command, deselect.
@@ -689,6 +588,12 @@ mod tests {
     /// Fast mode: the loaded waveform is 4 s and turns every code but black white.
     #[test]
     fn fast_refresh_with_the_loaded_waveform() {
+        for lut in [fast_lut(), firmware_lut()] {
+            fast_refresh(&lut);
+        }
+    }
+
+    fn fast_refresh(table: &[u8]) {
         let mut p = FrameEpd::new();
         p.set_power(0, true);
         p.set_rails(true);
@@ -697,7 +602,7 @@ mod tests {
         cmd(&mut p, 0, 1, &data);
         cmd(&mut p, 0, 0xff, &[0x04]);
         let mut lut = vec![0x20];
-        lut.extend(fast_lut());
+        lut.extend(table);
         cmd(&mut p, 0, 0xff, &lut);
         cmd(&mut p, 0, 0xff, &[0x12, 0x01]);
         p.update(4000 * MS);

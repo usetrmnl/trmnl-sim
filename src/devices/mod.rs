@@ -1,5 +1,6 @@
 pub mod dual_epd;
 pub mod epd;
+pub mod epd_waveform;
 pub mod esp_at_modem;
 pub mod frame_epd;
 pub mod i2c;

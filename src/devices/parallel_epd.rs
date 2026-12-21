@@ -71,6 +71,11 @@
 //! the level darknesses ([`GRAY_KNOTS`]): level `n` shows as exactly
 //! `255 - 17n` of the source image.
 //!
+//! The rates hold for source rails of ±15 V ([`RAIL_VOLTS`]); at the lower voltages the PMIC
+//! can be set to ([`ParallelEpd::set_rail_volts`]) a push does proportionally less. A push does
+//! the same whatever the scan takes: on a real panel a pixel is driven until its row's next
+//! scan, but the simulated SoC's transfers take no time, so the scans' times mean nothing here.
+//!
 //! # Output
 //!
 //! [`ParallelEpd::frame`] is a [`SharedFrame`] updated at the end of every
@@ -95,6 +100,8 @@ pub const PUSH_RATE_BLACK: f32 = 0.64;
 pub const PUSH_RATE_WHITE: f32 = 0.62;
 /// Rate multiplier for the first push after a push in the other direction.
 pub const REVERSAL_FACTOR: f32 = 0.4;
+/// The source rails' voltage the push rates hold for.
+pub const RAIL_VOLTS: f32 = 15.0;
 /// An update ends when a neutral scan is followed by this much time without a scan.
 pub const UPDATE_IDLE_GAP_NS: u64 = 20_000_000;
 
@@ -191,18 +198,38 @@ const fn code_counts() -> [[u8; 2]; 256] {
 }
 static CODE_COUNTS: [[u8; 2]; 256] = code_counts();
 
+/// The fractions of the remaining distance a black and a white push cover.
+#[derive(Clone, Copy, Debug)]
+pub struct PushRates {
+    black: f32,
+    white: f32,
+}
+
+impl PushRates {
+    pub const NOMINAL: PushRates = PushRates { black: PUSH_RATE_BLACK, white: PUSH_RATE_WHITE };
+
+    /// The rates at another rail voltage: at half the voltage, two pushes do the work of one.
+    fn at_volts(volts: f32) -> Self {
+        if volts == RAIL_VOLTS {
+            return Self::NOMINAL;
+        }
+        let moved = |k: f32| 1.0 - (1.0 - k).powf(volts / RAIL_VOLTS);
+        PushRates { black: moved(PUSH_RATE_BLACK), white: moved(PUSH_RATE_WHITE) }
+    }
+}
+
 /// Apply one push (`code` as on the bus) to a pixel. No-op codes leave it alone.
 #[inline(always)]
-pub fn apply_push(d: &mut f32, last: &mut u8, code: u8) {
+pub fn apply_push(d: &mut f32, last: &mut u8, code: u8, rates: PushRates) {
     match code {
         PUSH_BLACK => {
             let f = if *last == PUSH_WHITE { REVERSAL_FACTOR } else { 1.0 };
-            *d += PUSH_RATE_BLACK * f * (1.0 - *d);
+            *d += rates.black * f * (1.0 - *d);
             *last = PUSH_BLACK;
         }
         PUSH_WHITE => {
             let f = if *last == PUSH_BLACK { REVERSAL_FACTOR } else { 1.0 };
-            *d -= PUSH_RATE_WHITE * f * *d;
+            *d -= rates.white * f * *d;
             *last = PUSH_WHITE;
         }
         _ => {}
@@ -262,6 +289,7 @@ pub struct ParallelEpd {
     geom: PanelGeometry,
     powered: bool,
     oe: bool,
+    rates: PushRates,
     spv: bool,
     ckv: bool,
     le: bool,
@@ -289,6 +317,7 @@ impl ParallelEpd {
             geom,
             powered: false,
             oe: true,
+            rates: PushRates::NOMINAL,
             spv: true,
             ckv: false,
             le: false,
@@ -387,6 +416,11 @@ impl ParallelEpd {
         self.powered = on;
     }
 
+    /// The voltage of the source rails. Not in save points: the board sets it again.
+    pub fn set_rail_volts(&mut self, volts: f32) {
+        self.rates = PushRates::at_volts(volts);
+    }
+
     pub fn set_output_enable(&mut self, _now_ns: u64, on: bool) {
         self.oe = on;
     }
@@ -451,6 +485,7 @@ impl ParallelEpd {
         let state = &mut self.state[base..base + w];
         let last = &mut self.last_dir[base..base + w];
         let pix = &mut self.pixels[base..base + w];
+        let rates = self.rates;
         let (mut black, mut white) = (0u32, 0u32);
         for (k, &b) in data.iter().enumerate() {
             let [nb, nw] = CODE_COUNTS[b as usize];
@@ -469,7 +504,7 @@ impl ParallelEpd {
                     continue;
                 }
                 let x = if self.geom.mirror_x { w - 1 - col } else { col };
-                apply_push(&mut state[x], &mut last[x], code);
+                apply_push(&mut state[x], &mut last[x], code, rates);
                 pix[x] = to_pixel(state[x]);
             }
         }

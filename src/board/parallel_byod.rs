@@ -199,7 +199,8 @@ impl ParallelByodBoard {
                 );
                 let tps = self.i2c.device_mut::<Tps65185>().expect("tps65185");
                 tps.set_pins(now, wakeup, pwrup);
-                let rails = tps.rails_on(now);
+                let (rails, volts) = (tps.rails_on(now), tps.rail_volts());
+                self.panel.set_rail_volts(volts);
                 self.panel.set_power(now, rails);
                 self.panel.set_output_enable(now, oe);
             }
@@ -213,9 +214,10 @@ impl ParallelByodBoard {
                 );
                 let tps = self.i2c.device_mut::<Tps65185>().expect("tps65185");
                 tps.set_pins(now, wakeup, pwrup);
-                let (rails, good) = (tps.rails_on(now), tps.pwr_good(now));
+                let (rails, good, volts) = (tps.rails_on(now), tps.pwr_good(now), tps.rail_volts());
                 let tca = self.i2c.device_mut::<Tca9535>().expect("tca9535");
                 tca.set_input(sensoria::PWR_GOOD, good);
+                self.panel.set_rail_volts(volts);
                 self.panel.set_power(now, rails);
                 self.panel.set_output_enable(now, oe);
                 self.drive_rows(now);

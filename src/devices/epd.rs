@@ -3,6 +3,7 @@
 
 use sim_api::SharedFrame;
 
+use super::epd_waveform::Rails;
 use crate::savepoint::{StateReader, StateWriter};
 
 pub trait SpiEpd: Send {
@@ -14,6 +15,13 @@ pub trait SpiEpd: Send {
     /// Panels with two controllers (see `dual_epd`): the second chip select's level,
     /// set before each `set_pins`. Single-controller panels have none.
     fn set_cs2(&mut self, _cs2: bool) {}
+    /// The frame rate (PLL) and rail voltages (PWR) a loaded waveform plays with, on
+    /// controllers that take one.
+    fn drive_settings(&self) -> Option<(u8, Rails)> {
+        None
+    }
+    /// Panels with two controllers: use the main controller's settings.
+    fn set_drive_settings(&mut self, _pll: u8, _rails: Rails) {}
     /// The level the controller drives on MOSI while answering a read, if any.
     fn mosi_out(&self) -> Option<bool> {
         None
