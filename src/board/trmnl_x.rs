@@ -161,7 +161,8 @@ impl TrmnlX {
         let strap_low = out_en >> P_MODEM_SPI_BOOT & 1 != 0 && levels >> P_MODEM_SPI_BOOT & 1 == 0;
         let tps = self.i2c.device_mut::<Tps65185>().expect("tps65185");
         tps.set_pins(now, wakeup, pwrup);
-        let rails = tps.rails_on(now);
+        let (rails, volts) = (tps.rails_on(now), tps.rail_volts());
+        self.panel.set_rail_volts(volts);
         self.panel.set_power(now, rails);
         self.panel.set_output_enable(now, oe);
         if (en, strap_low) != self.modem_power {

@@ -14,6 +14,10 @@
 //!
 //! Other black-and-white UC81xx panels (5.83" 648x480, 3.68" 792x528) are the same
 //! controller at another size ([`Uc8179::with_size`]).
+//!
+//! Their waveforms are either the LUT registers 0x21..0x25 (`PSR` bit 5), played as written
+//! at the frame rate `PLL` sets and the voltages `PWR` sets, or one of the panel's own, picked
+//! by the forced temperature ([`OtpWaveform`]).
 
 use std::sync::Arc;
 
@@ -30,11 +34,111 @@ const MS: u64 = 1_000_000;
 /// Longest waveform table a color controller holds.
 const TABLE_MAX: usize = 1024;
 
-#[derive(Clone, Copy)]
+/// The levels of a black-and-white panel's LUT: the source at VCOM, or on one of the rails.
+/// VDHR, the red pigment's rail on other panels, has VDH's sign: a weaker push to black.
+const LV_VDH: u8 = 1;
+const LV_VDL: u8 = 2;
+const LV_VDHR: u8 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Phase {
-    /// 0=GND, 1=VDH (towards black), 2=VDL (towards white), 3=VDHR
     level: u8,
     frames: u32,
+}
+
+fn to_black(frames: u32) -> Phase {
+    Phase { level: LV_VDH, frames }
+}
+
+fn to_white(frames: u32) -> Phase {
+    Phase { level: LV_VDL, frames }
+}
+
+/// A black-and-white panel's `PWR` after a reset: VDH and VDL at 14 V, VDHR at 3 V.
+const KW_RAILS: Rails = [0x07, 0x17, 0x3a, 0x3a, 0x03, 0x00];
+/// The VDH and VDL [`K_BLACK`] and [`K_WHITE`] hold for, which every register waveform
+/// bb_epaper has for these panels sets (`PWR` 0x3f).
+const RAIL_VOLTS: f32 = 15.0;
+
+/// The frame rates of `PLL` FRS[3:0], in Hz (UC8179 datasheet, R30h).
+const FRAME_HZ: [u64; 16] = [5, 10, 15, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 130, 150, 200];
+
+/// The waveforms in the memory of a black-and-white 7.5" panel. A forced temperature (`CCSET`
+/// TSFIX, then `TSSET`) no real panel reaches picks the ones after the first; the TRMNL OG uses
+/// those with the server's temperature profile 1 (bb_epaper EP75_800x480_GEN2 and _4GRAY_GEN2).
+/// Their real frames aren't known: these are made up to have the right effect and, for the last
+/// two, the right length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OtpWaveform {
+    Full,
+    /// 0x5a: the full refresh with shorter flashes.
+    Fast,
+    /// 0x5f: 4 grays from both planes, in 1.5 s.
+    FourGray,
+    /// 0x6e: drives only the pixels whose OLD and NEW differ, without flashes, in 435 ms
+    /// (GxEPD2's measurement for the GDEY075T7).
+    Partial,
+}
+
+impl OtpWaveform {
+    fn select(cascade: u8, forced_temp: u8) -> Self {
+        match forced_temp {
+            _ if cascade & 0x02 == 0 => OtpWaveform::Full,
+            0x5f => OtpWaveform::FourGray,
+            0x6e => OtpWaveform::Partial,
+            0x5a.. => OtpWaveform::Fast,
+            _ => OtpWaveform::Full,
+        }
+    }
+
+    /// What a pixel goes through whose color goes from `old` to `new` (true = black).
+    fn schedule(self, old: bool, new: bool) -> Vec<Phase> {
+        let flash = |n| match new {
+            true => vec![to_white(n), to_black(n), to_white(n), to_black(n * 2)],
+            false => vec![to_black(n), to_white(n), to_black(n), to_white(n * 2)],
+        };
+        match self {
+            OtpWaveform::Full => flash(18),
+            OtpWaveform::Fast => flash(8),
+            // The planes hold the gray as in bb_epaper's register waveforms for this panel; the
+            // two middle grays end with those waveforms' last pushes, so they come out the same.
+            OtpWaveform::FourGray => {
+                let mut s = vec![to_black(16), to_white(16), to_black(16)];
+                s.extend(match (old, new) {
+                    (false, false) => vec![to_white(27)],
+                    (false, true) => vec![to_white(10), to_black(6), to_white(8), to_black(3)],
+                    (true, false) => vec![to_white(11), to_black(4), to_white(6), to_black(6)],
+                    (true, true) => vec![to_black(27)],
+                });
+                s
+            }
+            OtpWaveform::Partial => match (old, new) {
+                (false, true) => vec![to_black(22)],
+                (true, false) => vec![to_white(22)],
+                _ => vec![Phase { level: 0, frames: 22 }],
+            },
+        }
+    }
+}
+
+/// How far one frame at each driven level moves a pixel: a fraction of the way to black
+/// (`vdh`, `vdhr`) or to white (`vdl`).
+#[derive(Clone, Copy)]
+struct FrameResponse {
+    vdh: f32,
+    vdl: f32,
+    vdhr: f32,
+}
+
+impl FrameResponse {
+    /// `rails` is `PWR`, for a register waveform. A frame's effect grows with its length and its
+    /// voltage: half as long, or at half the voltage, two frames do the work of one.
+    fn new((k_black, k_white): (f32, f32), frame_ns: u64, rails: Option<&Rails>) -> Self {
+        let volts = |byte: usize| rails.map_or(RAIL_VOLTS, |r| 2.4 + 0.2 * (r[byte] & 0x3f) as f32);
+        let frames = frame_ns as f32 / (20 * MS) as f32;
+        let moved = |k: f32, volts: f32| 1.0 - (1.0 - k).powf(frames * volts / RAIL_VOLTS);
+        FrameResponse { vdh: moved(k_black, volts(2)), vdl: moved(k_white, volts(3)), vdhr: moved(k_black, volts(4)) }
+    }
 }
 
 /// Pixel codes of the color panels, as the host sends them (Spectra 6 has no code 4).
@@ -166,7 +270,7 @@ impl ColorPanel {
     }
 }
 
-/// Particle response per frame of drive: each frame towards black moves a pixel this
+/// Particle response per 50 Hz frame of drive at 15 V: each frame towards black moves a pixel this
 /// fraction of the way to full black, each frame towards white this fraction of the way
 /// to white (white particles respond faster). With [`optical`], fitted so bb_epaper's
 /// 4-gray waveforms for the 7.5" panel land on the intended 0/85/170/255 and the OTP
@@ -177,8 +281,9 @@ const K_WHITE: f32 = 0.3425;
 
 /// The Xteink X3's 3.68" panel: much faster to black, slower to white, fitted the same way
 /// to bb_epaper's epd368g_init (whose gray levels are 4 frames towards black, and 21
-/// towards black then 4 towards white).
-pub const X3_RESPONSE: (f32, f32) = (0.214, 0.2126);
+/// towards black then 4 towards white). They play at `PLL` 0x09, 80 Hz, where a frame moves a
+/// pixel 0.214 of the way to black and 0.2126 to white.
+pub const X3_RESPONSE: (f32, f32) = (0.3197, 0.3178);
 
 /// How dark a pixel looks for a particle state (0 = white .. 1 = black): a mild S-curve,
 /// as partly-driven particles scatter less light than their position suggests.
@@ -194,6 +299,7 @@ struct Refresh {
     frame_ns: u64,
     /// Per LUT (index = old<<1 | new, in "color" space: 1=black), the flattened phases.
     schedules: [Vec<Phase>; 4],
+    response: FrameResponse,
     total_frames: u32,
     /// Pixel-space region being refreshed (x0, y0, x1, y1) exclusive.
     region: (usize, usize, usize, usize),
@@ -251,10 +357,11 @@ pub struct Uc8179 {
     /// Show the flashes of a color refresh (else the old image stays up).
     pub flashing: bool,
     color_refresh: Option<(u64, usize)>,
-    /// Color panel: the second PSR byte (bit 7 plays the table instead of the built-in
-    /// waveform), the rail voltages (PWR), and the waveform table loaded into register 0x20.
-    psr2: u8,
+    /// The rail voltages (PWR).
     rails: Rails,
+    /// Color panel: the second PSR byte (bit 7 plays the table instead of the built-in
+    /// waveform), and the waveform table loaded into register 0x20.
+    psr2: u8,
     table: Vec<u8>,
     clock: FrameClock,
     /// The refresh in progress is a loaded waveform's: its start, and the waveform playing.
@@ -310,7 +417,7 @@ impl Uc8179 {
             color: None,
             color_refresh: None,
             psr2: 0,
-            rails: DEFAULT_RAILS,
+            rails: KW_RAILS,
             table: Vec::new(),
             clock: FrameClock::BWRY,
             waveform_refresh: None,
@@ -355,6 +462,7 @@ impl Uc8179 {
         p.color = Some((kind, kind.white_ram(w * h)));
         p.clock = kind.frame_clock();
         p.pll = COLOR_PLL;
+        p.rails = DEFAULT_RAILS;
         p.frame.lock().rgb = Some(vec![255; w * h * 3]);
         p
     }
@@ -478,7 +586,7 @@ impl Uc8179 {
         self.cdi = [0x11, 0x07];
         self.pll = if self.color.is_some() { COLOR_PLL } else { 0x06 };
         self.psr2 = 0;
-        self.rails = DEFAULT_RAILS;
+        self.rails = if self.color.is_some() { DEFAULT_RAILS } else { KW_RAILS };
         self.table.clear();
         self.partial_mode = false;
         self.window = (0, 0, self.w, self.h);
@@ -726,17 +834,7 @@ impl Uc8179 {
         let region = if self.partial_mode { self.window } else { (0, 0, self.w, self.h) };
         let use_reg_lut = self.psr & 0x20 != 0;
         let invert = self.cdi[0] & 1 != 0; // DDX[0]: 1 => data bit 1 means white
-        let frame_hz = match self.pll & 0x3f {
-            0x06 => 50,
-            0x0f => 200,
-            0x3c => 50,
-            0x3a => 100,
-            0x29 => 150,
-            0x39 => 200,
-            0x31 => 171,
-            _ => 50,
-        };
-        let frame_ns = 1_000_000_000 / frame_hz;
+        let frame_ns = 1_000_000_000 / FRAME_HZ[(self.pll & 0x0f) as usize];
 
         let schedules: [Vec<Phase>; 4] = if use_reg_lut {
             // Selector index: old<<1 | new, in raw bit space (not color). Map to LUT registers:
@@ -759,23 +857,12 @@ impl Uc8179 {
             }
             s
         } else {
-            // OTP waveform: flash to the inverse, black, white, then drive to the target.
-            let fast = self.cascade & 0x02 != 0 && self.forced_temp >= 0x5a;
-            let n = if fast { 8 } else { 18 };
-            let to_black = |f| Phase { level: 1, frames: f };
-            let to_white = |f| Phase { level: 2, frames: f };
-            let tb = vec![to_white(n), to_black(n), to_white(n), to_black(n * 2)];
-            let tw = vec![to_black(n), to_white(n), to_black(n), to_white(n * 2)];
-            let (bl, wh) = (tb, tw);
-            let mut s: [Vec<Phase>; 4] = Default::default();
-            for old in 0..2 {
-                for new in 0..2 {
-                    let nc_black = (new == 1) != invert;
-                    s[old << 1 | new] = if nc_black { bl.clone() } else { wh.clone() };
-                }
-            }
-            s
+            let otp = OtpWaveform::select(self.cascade, self.forced_temp);
+            std::array::from_fn(|i| otp.schedule((i >> 1 == 1) != invert, (i & 1 == 1) != invert))
         };
+        // The panel's own waveforms are made up to have the right effect whatever PWR says
+        let rails = use_reg_lut.then_some(&self.rails);
+        let response = FrameResponse::new((self.k_black, self.k_white), frame_ns, rails);
         let total_frames = schedules.iter().map(|s| s.iter().map(|p| p.frames).sum::<u32>()).max().unwrap_or(0);
 
         let (x0, y0, x1, y1) = region;
@@ -790,8 +877,17 @@ impl Uc8179 {
             }
         }
         self.busy_until = now + total_frames as u64 * frame_ns + 5 * MS;
-        self.refresh =
-            Some(Refresh { start: now, frame_ns, schedules, total_frames, region, sel, start_state, frames_done: 0 });
+        self.refresh = Some(Refresh {
+            start: now,
+            frame_ns,
+            schedules,
+            response,
+            total_frames,
+            region,
+            sel,
+            start_state,
+            frames_done: 0,
+        });
         self.refresh_count += 1;
         if self.cdi[0] & 0x08 != 0 {
             // N2OCP: copy NEW to OLD after refresh
@@ -911,15 +1007,16 @@ impl Uc8179 {
 
     /// What a schedule does to a pixel's darkness over frames [from, to), as an affine map
     /// `d -> a * d + b` (the per-frame particle response is affine, so frames compose).
-    fn response(s: &[Phase], from: u32, to: u32, (k_black, k_white): (f32, f32)) -> (f32, f32) {
+    fn response(s: &[Phase], from: u32, to: u32, k: FrameResponse) -> (f32, f32) {
         let (mut a, mut b) = (1.0f32, 0.0f32);
         let mut t = 0u32;
         for ph in s {
             let n = ((t + ph.frames).min(to) as i32 - t.max(from) as i32).max(0);
-            // One frame towards black: d += k_black * (1 - d); towards white: d -= k_white * d.
+            // One frame towards black: d += k * (1 - d); towards white: d -= k * d.
             let (fa, fb) = match ph.level {
-                1 => (1.0 - k_black, k_black),
-                2 => (1.0 - k_white, 0.0),
+                LV_VDH => (1.0 - k.vdh, k.vdh),
+                LV_VDL => (1.0 - k.vdl, 0.0),
+                LV_VDHR => (1.0 - k.vdhr, k.vdhr),
                 _ => (1.0, 0.0),
             };
             for _ in 0..n {
@@ -939,9 +1036,6 @@ impl Uc8179 {
             return self.update_color(now);
         }
         let Some(r) = &mut self.refresh else { return };
-        // K_BLACK and K_WHITE are per 50 Hz frame; a faster frame moves particles less.
-        let per_frame = |k: f32| 1.0 - (1.0 - k).powf(r.frame_ns as f32 / (20 * MS) as f32);
-        let k = (per_frame(self.k_black), per_frame(self.k_white));
         let target = (((now.saturating_sub(r.start)) / r.frame_ns) as u32).min(r.total_frames);
         if target == r.frames_done {
             if target >= r.total_frames {
@@ -949,7 +1043,8 @@ impl Uc8179 {
             }
             return;
         }
-        let resp: [(f32, f32); 4] = std::array::from_fn(|i| Self::response(&r.schedules[i], r.frames_done, target, k));
+        let resp: [(f32, f32); 4] =
+            std::array::from_fn(|i| Self::response(&r.schedules[i], r.frames_done, target, r.response));
         r.frames_done = target;
         let (x0, y0, x1, _) = r.region;
         let w = x1 - x0;
@@ -1337,6 +1432,102 @@ mod tests {
         v
     }
 
+    /// `PWR` as bb_epaper's epd75_old_gray_init sets it: VDH and VDL at 15 V, VDHR at 3 V.
+    const PWR_15V: &[u8] = &[0x07, 0x07, 0x3f, 0x3f, 0x03];
+
+    /// Pixels 0..3 of the first row get (old, new) = 00, 01, 10, 11.
+    fn four_codes(p: &mut Uc8179, now: u64) -> [u8; 4] {
+        let mut old = vec![0u8; WIDTH / 8 * HEIGHT];
+        let mut new = old.clone();
+        old[0] = 0b0011_0000;
+        new[0] = 0b0101_0000;
+        cmd(p, now, 0x04, &[]);
+        cmd(p, now, 0x10, &old);
+        cmd(p, now, 0x13, &new);
+        cmd(p, now, 0x12, &[]);
+        p.update(now + 60_000 * MS);
+        *p.frame.lock().pixels.first_chunk().unwrap()
+    }
+
+    /// The four grays after a refresh with register LUTs (WW, BW, WB, BB).
+    fn gray_refresh(settings: &[(u8, &[u8])], luts: [&[[u8; 6]]; 4]) -> [u8; 4] {
+        let mut p = Uc8179::new(0);
+        cmd(&mut p, 0, 0x00, &[0x3f]); // PSR: LUTs from registers
+        cmd(&mut p, 0, 0x50, &[0x00, 0x07]);
+        for (c, data) in settings {
+            cmd(&mut p, 0, *c, data);
+        }
+        for (i, l) in luts.iter().enumerate() {
+            cmd(&mut p, 0, 0x21 + i as u8, &lut(l));
+        }
+        four_codes(&mut p, 0)
+    }
+
+    #[test]
+    fn a_register_waveform_shows_its_pushes_voltages_and_frame_rate() {
+        // A flash to white, then a push of `n` frames at the given level
+        let push = |settings: &[(u8, &[u8])], level: u8, n: u8| {
+            let row = [[0x60, 20, 60, 0, 0, 1], [level << 6, n, 0, 0, 0, 1]];
+            gray_refresh(settings, [&row; 4])[0]
+        };
+        let pwr: (u8, &[u8]) = (0x01, PWR_15V);
+        let black = |n| push(&[pwr], LV_VDH, n);
+        let levels = [0, 2, 4, 6, 9].map(black);
+        assert!(levels[0] < 5 && levels.is_sorted_by(|a, b| a < b), "longer pushes: {levels:?}");
+        // VDH at 9 V does the work of 15 V in 5/3 the frames
+        let weak: (u8, &[u8]) = (0x01, &[0x07, 0x07, 0x21, 0x3f, 0x03]);
+        assert!(push(&[weak], LV_VDH, 6) < black(6));
+        assert_eq!(push(&[weak], LV_VDH, 10), black(6));
+        // 100 Hz frames are half as long as 50 Hz ones; only FRS[3:0] counts
+        assert_eq!(push(&[pwr, (0x30, &[0x0b])], LV_VDH, 12), black(6));
+        assert_eq!(push(&[pwr, (0x30, &[0x3b])], LV_VDH, 12), black(6));
+        // VDHR pushes to black too, weakly at its usual 3 V
+        assert!((1..black(2)).contains(&push(&[pwr], LV_VDHR, 4)));
+    }
+
+    #[test]
+    fn the_panels_own_four_gray_waveform_shows_the_same_levels() {
+        // bb_epaper's epd75_gray_init, the OG's with temperature profile 1; the register
+        // waveform maps the planes to the same grays (see the next test's LUTs).
+        let mut p = Uc8179::new(0);
+        cmd(&mut p, 0, 0x00, &[0x1f]);
+        cmd(&mut p, 0, 0x50, &[0x90, 0x07]);
+        cmd(&mut p, 0, 0xe0, &[0x02]);
+        cmd(&mut p, 0, 0xe5, &[0x5f]);
+        let levels = four_codes(&mut p, 0);
+        for (got, want) in levels.iter().zip([0u8, 85, 170, 255]) {
+            assert!(got.abs_diff(want) <= 3, "levels {levels:?}, want 0/85/170/255");
+        }
+        assert_eq!(p.busy_until / MS, 1505);
+    }
+
+    #[test]
+    fn the_panels_own_partial_waveform_drives_only_changed_pixels() {
+        // bb_epaper's epd75_init_partial_gen2, whose CDI has data bit 1 = white
+        let mut p = Uc8179::new(0);
+        cmd(&mut p, 0, 0x00, &[0x1f]);
+        cmd(&mut p, 0, 0x50, &[0x29, 0x07]);
+        cmd(&mut p, 0, 0xe0, &[0x02]);
+        cmd(&mut p, 0, 0xe5, &[0x6e]);
+        p.state.fill(0.5);
+        let [kept_black, to_white, to_black, kept_white] = four_codes(&mut p, 0);
+        assert_eq!([kept_black, kept_white], [128; 2], "undriven");
+        assert!(to_white < 5 && to_black > 250, "{to_white} {to_black}");
+        assert!(p.busy_until < 460 * MS);
+        // No flashes on the way: a pixel only ever moves towards its new color
+        p.state.fill(1.0);
+        cmd(&mut p, 0, 0x10, &vec![0; WIDTH / 8 * HEIGHT]);
+        cmd(&mut p, 0, 0x13, &vec![0xff; WIDTH / 8 * HEIGHT]);
+        cmd(&mut p, 0, 0x12, &[]);
+        let shades: Vec<u8> = (1..=22)
+            .map(|i| {
+                p.update(i * 20 * MS);
+                p.frame.lock().pixels[0]
+            })
+            .collect();
+        assert!(shades.is_sorted_by(|a, b| a >= b), "{shades:?}");
+    }
+
     #[test]
     fn four_gray_waveform_gives_the_intended_levels() {
         // bb_epaper's epd75_old_gray_init (TRMNL OG 4-gray mode): WW, BW, WB, BB.
@@ -1346,24 +1537,7 @@ mod tests {
             &[[0x40, 10, 0, 0, 0, 1], [0x90, 25, 25, 0, 0, 1], [0x10, 25, 15, 0, 0, 1], [0x99, 16, 6, 8, 3, 1]],
             &[[0x40, 10, 0, 0, 0, 1], [0x00, 18, 18, 14, 0, 1], [0x40, 18, 22, 0, 0, 1], [0x50, 35, 1, 0, 0, 1]],
         ];
-        let mut p = Uc8179::new(0);
-        cmd(&mut p, 0, 0x00, &[0x3f]); // PSR: LUTs from registers
-        cmd(&mut p, 0, 0x50, &[0x00, 0x07]);
-        for (i, l) in luts.iter().enumerate() {
-            cmd(&mut p, 0, 0x21 + i as u8, &lut(l));
-        }
-        // Pixels 0..3 of the first row get (old, new) = 00, 01, 10, 11.
-        let mut old = vec![0u8; WIDTH / 8 * HEIGHT];
-        let mut new = old.clone();
-        old[0] = 0b0011_0000;
-        new[0] = 0b0101_0000;
-        cmd(&mut p, 0, 0x04, &[]);
-        cmd(&mut p, 0, 0x10, &old);
-        cmd(&mut p, 0, 0x13, &new);
-        cmd(&mut p, 0, 0x12, &[]);
-        p.update(60_000 * MS);
-        let f = p.frame.lock();
-        let mut levels: Vec<u8> = f.pixels[..4].to_vec();
+        let mut levels = gray_refresh(&[(0x01, PWR_15V)], luts);
         levels.sort();
         for (got, want) in levels.iter().zip([0u8, 85, 170, 255]) {
             assert!(got.abs_diff(want) <= 3, "levels {levels:?}, want 0/85/170/255");
@@ -1384,6 +1558,8 @@ mod tests {
         let (w, h) = (792, 528);
         let mut p = Uc8179::with_size(0, w, h).with_response(X3_RESPONSE);
         cmd(&mut p, 0, 0x00, &[0x3b, 0x08]);
+        cmd(&mut p, 0, 0x01, &[0x07, 0x17, 0x3f, 0x3f, 0x17]);
+        cmd(&mut p, 0, 0x30, &[0x09]);
         for (i, l) in luts.iter().enumerate() {
             cmd(&mut p, 0, 0x21 + i as u8, &lut(&[flip, *l]));
         }

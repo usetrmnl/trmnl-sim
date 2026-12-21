@@ -115,6 +115,16 @@ impl Tps65185 {
         -10 * raw
     }
 
+    /// The source rails' voltage (VPOS = -VNEG) as VADJ's VSET sets it.
+    pub fn rail_volts(&self) -> f32 {
+        match self.regs[REG_VADJ as usize] & 7 {
+            4 => 14.75,
+            5 => 14.5,
+            6 => 14.25,
+            _ => 15.0,
+        }
+    }
+
     pub fn reg(&self, r: u8) -> u8 {
         self.regs.get(r as usize).copied().unwrap_or(0)
     }
@@ -217,6 +227,16 @@ mod tests {
     fn read_pg(bus: &mut I2cBus, now: u64) -> u8 {
         assert!(bus.write_txn(now, 0x68, &[REG_PG]));
         bus.read_txn(now, 0x68, 1).unwrap()[0]
+    }
+
+    #[test]
+    fn vadj_sets_the_source_rails() {
+        let mut bus = I2cBus::new();
+        bus.add(Box::new(Tps65185::new()));
+        assert_eq!(tps(&mut bus).rail_volts(), 15.0);
+        // FastEPD's (commented out) "change from +/-15 to +/-14.25"
+        assert!(bus.write_txn(0, 0x68, &[REG_VADJ, 0x06]));
+        assert_eq!(tps(&mut bus).rail_volts(), 14.25);
     }
 
     #[test]

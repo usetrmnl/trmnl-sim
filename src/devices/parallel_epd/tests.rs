@@ -302,9 +302,13 @@ fn pattern_b(x: usize, y: usize) -> bool {
 // ---- Physics calibration (single pixel) ----
 
 fn replay(seq: &[u8], d0: f32, last0: u8) -> (f32, u8) {
+    replay_at(seq, d0, last0, PushRates::NOMINAL)
+}
+
+fn replay_at(seq: &[u8], d0: f32, last0: u8, rates: PushRates) -> (f32, u8) {
     let (mut d, mut last) = (d0, last0);
     for &c in seq {
-        apply_push(&mut d, &mut last, c);
+        apply_push(&mut d, &mut last, c, rates);
     }
     (d, last)
 }
@@ -354,6 +358,33 @@ fn physics_graytable_is_monotonic_ramp() {
         assert!((d - k).abs() < 1e-5, "GRAY_KNOTS[{}] = {k}, physics gives {d}", 15 - i);
     }
     assert_eq!(px, (0..16).map(|i| 255 - 17 * i).collect::<Vec<u8>>());
+}
+
+#[test]
+fn a_changed_gray_table_shows() {
+    let (w, l) = cleared_white();
+    let shown = |row: &[u8]| to_pixel(replay(row, w, l).0);
+    for level in 0..16 {
+        let row = &GRAYTABLE[level * PASSES..(level + 1) * PASSES];
+        let with = |push: u8| shown(&[row, &[push]].concat());
+        // Black and white have nowhere further to go
+        assert!(with(PUSH_BLACK) > shown(row) || level == 0, "level {level} with one more black push");
+        assert!(with(PUSH_WHITE) < shown(row) || level == 15, "level {level} with one more white push");
+    }
+    // The first level's pushes, one to three of them
+    let black: Vec<u8> = (1..=3).map(|n| shown(&[1u8; 3][..n])).collect();
+    assert!(black.is_sorted_by(|a, b| a < b), "{black:?}");
+}
+
+#[test]
+fn a_lower_rail_voltage_weakens_the_pushes() {
+    let (w, l) = cleared_white();
+    let black = |volts| replay_at(&GRAYTABLE[..PASSES], w, l, PushRates::at_volts(volts)).0;
+    assert_eq!(black(RAIL_VOLTS), gray_levels()[0]);
+    assert!(black(14.25) < black(14.5) && black(14.5) < black(15.0));
+    // Half the voltage takes twice the pushes
+    let half = PushRates::at_volts(RAIL_VOLTS / 2.0);
+    assert!((replay_at(&[1; 6], 0.0, 0, half).0 - replay(&[1; 3], 0.0, 0).0).abs() < 1e-5);
 }
 
 // ---- Full-panel tests ----

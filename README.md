@@ -238,6 +238,32 @@ in `src/devices/epd_waveform.rs`, with the observations behind them; its tests c
 they show what a change to the numbers breaks. Without a loaded table, color refreshes show
 the full colors.
 
+### Grayscale waveforms
+
+The black-and-white panels play the firmware's waveform frame by frame too, so a changed gray
+table shows in screenshots. A pixel starts from what is on the glass; every push moves it part of
+the way to black or white.
+
+| Panel | What is played |
+|---|---|
+| TRMNL OG and the other UC81xx panels | the LUT registers 0x21-0x25 (when PSR selects them), at PLL's frame rate and PWR's voltages (VDH, VDL, VDHR) |
+| TRMNL X and the other parallel panels | the pushes of every scan FastEPD sends: its gray table (`u8_graytable`, `setCustomMatrix`), clears and pass counts, at the voltage the TPS65185's VADJ sets |
+| SSD16xx boards | the custom LUT (0x32); its voltages are ignored |
+
+The OG's newer panels have a fast, a 4-gray and a flicker-free partial waveform of their own,
+picked by a forced temperature (0xE5 = 0x5A, 0x5F, 0x6E); the firmware uses them with the server's
+`temperature_profile` `a`. Their frames aren't published: the simulated ones show the right
+grays, in about the right time for the last two.
+
+**As with the colors, this ranks waveforms; it does not predict shades.** Nothing here was
+measured on a panel. The numbers are fitted so that the firmware's current tables come out as the
+evenly spaced grays they are meant to be: 0/85/170/255 on the OG, 16 even steps on the X. So a real
+panel's unevenness with today's table doesn't show, and a changed table shows its difference from
+today's. On the X the size of a step says little, since the 16 levels are stretched to be
+even. Not modelled: VCOM, temperature, and on the X the length of a scan (bus speed, delays
+between scans): the simulated transfers take no time, so only the number and order of pushes
+count.
+
 ### SD cards
 
 The Frame has a microSD slot on its panel's SPI bus, selected by expander 1's pin 8 (the
@@ -790,8 +816,8 @@ found this way.
   no card-detect switch, instant writes and no erase commands.
 - Timing counts instructions (1 per cycle), not cycles; flash operations are instant.
 - The e-paper model is exact in pixels but approximate in grays and ghosting; the color panels'
-  built-in refresh is a fixed frame sequence, and what a [loaded waveform](#loaded-waveforms)
-  does to the glass is an estimate.
+  built-in refresh is a fixed frame sequence, and what a waveform does to the glass
+  ([color](#loaded-waveforms), [grayscale](#grayscale-waveforms)) is an estimate.
 - OTA to another build needs its ELF in a searched directory.
 - Save points: only deep-sleep ones keep chip state; a powered modem comes back off.
 
