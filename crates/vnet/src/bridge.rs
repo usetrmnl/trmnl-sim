@@ -4,7 +4,6 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
 
 use smoltcp::socket::tcp::{self, State};
-use smoltcp::time::Duration;
 
 use crate::TcpCut;
 
@@ -14,8 +13,7 @@ pub(crate) const TCP_BUF: usize = 64 * 1024;
 pub(crate) fn new_tcp_socket() -> tcp::Socket<'static> {
     let mut s = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; TCP_BUF]), tcp::SocketBuffer::new(vec![0; TCP_BUF]));
     s.set_nagle_enabled(false);
-    // Abort if the peer stops acknowledging our data for this long.
-    s.set_timeout(Some(Duration::from_secs(120)));
+    // No timeout: smoltcp applies it to an idle connection too, which a real network leaves open.
     s
 }
 
